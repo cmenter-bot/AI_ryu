@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>maru 현장점검</title>
+  <link rel="icon" href="/app/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/shared/base.css">
+  <style>
+    .choices { display: grid; gap: 12px; }
+    .choice { display: block; text-decoration: none; color: inherit; border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; }
+    .choice:hover { border-color: var(--sky); background: var(--sky-soft); }
+    .choice strong { display: block; font-size: 17px; color: var(--navy); margin-bottom: 4px; }
+    .choice span { font-size: 14px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="login-wrap">
+    <div class="login-card">
+      <div class="brand">MARU <b>현장점검</b></div>
+      <h1>어디로 들어갈까요?</h1>
+      <p>기상장비 및 각종 장비 유지보수 현장점검 사진 관리</p>
+      <div class="choices">
+        <a class="choice" href="/app/"><strong>📱 현장직원 앱</strong><span>점검 항목별로 사진 촬영·등록</span></a>
+        <a class="choice" href="/admin/"><strong>🖥 내부직원 관리 웹</strong><span>사진 수정 · 엑셀 사진대지 저장 · 현장/양식/계정 관리</span></a>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

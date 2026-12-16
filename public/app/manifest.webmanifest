@@ -1,0 +1,16 @@
+{
+  "name": "maru 현장점검",
+  "short_name": "maru 점검",
+  "start_url": "/app/",
+  "scope": "/app/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#12324f",
+  "theme_color": "#12324f",
+  "lang": "ko",
+  "icons": [
+    { "src": "/app/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/app/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/app/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

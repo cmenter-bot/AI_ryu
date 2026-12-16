@@ -1,0 +1,18 @@
+{
+  "name": "maru-inspection",
+  "version": "0.1.0",
+  "private": true,
+  "description": "maru 현장점검 사진 앱(현장직원) + 관리 웹(내부직원)",
+  "main": "src/server.js",
+  "type": "commonjs",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --no-warnings=ExperimentalWarning src/server.js",
+    "test": "node --no-warnings=ExperimentalWarning --test test/*.test.js"
+  },
+  "dependencies": {
+    "exceljs": "^4.4.0",
+    "express": "^5.1.0",
+    "multer": "^2.0.2"
+  }
+}

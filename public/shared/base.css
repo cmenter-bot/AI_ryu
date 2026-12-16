@@ -1,0 +1,64 @@
+:root {
+  --navy: #12324f;
+  --navy-2: #1d4b73;
+  --sky: #2b8ccf;
+  --sky-soft: #e6f2fb;
+  --bg: #f3f6f9;
+  --card: #ffffff;
+  --line: #dbe3ea;
+  --text: #1b2733;
+  --muted: #66788a;
+  --good: #1f8a4c;
+  --good-soft: #e3f4ea;
+  --bad: #c62828;
+  --bad-soft: #fde8e8;
+  --na: #7b8794;
+  --radius: 12px;
+  font-family: "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  border: 1px solid var(--line); background: #fff; border-radius: 10px;
+  padding: 9px 14px; font-weight: 600; white-space: nowrap;
+}
+.btn:hover { border-color: #b8c6d3; }
+.btn:disabled { opacity: .5; cursor: default; }
+.btn.primary { background: var(--navy); border-color: var(--navy); color: #fff; }
+.btn.primary:hover { background: var(--navy-2); }
+.btn.sky { background: var(--sky); border-color: var(--sky); color: #fff; }
+.btn.danger { color: var(--bad); }
+.btn.small { padding: 5px 10px; font-size: 13px; border-radius: 8px; }
+.btn.ghost { background: transparent; border-color: transparent; }
+input[type=text], input[type=password], input[type=date], input[type=search], select, textarea {
+  width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff;
+}
+textarea { resize: vertical; min-height: 60px; }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--sky); outline-offset: -1px; border-color: var(--sky); }
+label.field { display: block; margin-bottom: 14px; }
+label.field > span { display: block; font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+.muted { color: var(--muted); }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 12px; font-weight: 700; }
+.badge.draft { background: #fff4d6; color: #8a6100; }
+.badge.submitted { background: var(--good-soft); color: var(--good); }
+.badge.bad { background: var(--bad-soft); color: var(--bad); }
+.error { color: var(--bad); font-size: 14px; min-height: 20px; }
+
+#toasts { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 1000; display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; }
+.toast { background: rgba(18,50,79,.95); color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 14px; transition: opacity .5s; box-shadow: 0 6px 20px rgba(0,0,0,.2); }
+.toast.err { background: var(--bad); }
+.toast.hide { opacity: 0; }
+
+.login-wrap { min-height: 100vh; display: grid; place-items: center; padding: 20px; background: linear-gradient(160deg, var(--navy) 0%, var(--navy-2) 55%, var(--sky) 100%); }
+.login-card { width: 100%; max-width: 360px; background: #fff; border-radius: 18px; padding: 28px 24px; box-shadow: 0 20px 50px rgba(0,0,0,.25); }
+.login-card h1 { margin: 0 0 4px; font-size: 22px; color: var(--navy); }
+.login-card p { margin: 0 0 22px; color: var(--muted); font-size: 14px; }
+.brand { font-weight: 800; letter-spacing: .5px; }
+.brand b { color: var(--sky); }
+a.btn { text-decoration: none; color: inherit; }
+a.btn.primary { color: #fff; }
