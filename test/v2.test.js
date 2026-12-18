@@ -156,6 +156,20 @@ test('v2 사업·양식·장비·회차·점검 흐름', async () => {
   assert.equal(after.slots[1].photos[0].taken_at, '2026-03-10T10:00:00');
   assert.equal((await field('GET', `/api/photos/${up.data.id}/file`)).status, 200);
 
+  // 오프라인 재전송: 같은 client_key는 한 번만 저장, 칸 사진 교체
+  const pk = () => { const f = pf(); f.append('client_key', 'k-photo-1'); f.append('replace', '1'); return f; };
+  const r1 = await field('POST', `/api/slots/${insp.slots[3].id}/photos`, pk(), true);
+  const r2 = await field('POST', `/api/slots/${insp.slots[3].id}/photos`, pk(), true);
+  assert.equal(r1.status, 201);
+  assert.equal(r2.status, 200);
+  assert.equal(r2.data.id, r1.data.id);
+  const r3 = await field('POST', `/api/slots/${insp.slots[3].id}/photos`, (() => { const f = pf(); f.append('client_key', 'k-photo-2'); f.append('replace', '1'); return f; })(), true);
+  assert.equal(r3.status, 201);
+  after = (await field('GET', `/api/inspections/${id}`)).data;
+  assert.equal(after.slots[3].photos.length, 1);
+  assert.equal(after.slots[3].photos[0].id, r3.data.id);
+  assert.equal((await field('DELETE', `/api/photos/${r3.data.id}`)).status, 200);
+
   // 현황판
   let board = (await admin('GET', `/api/rounds/${round.data.id}/board`)).data;
   assert.equal((await field('GET', `/api/rounds/${round.data.id}/board`)).status, 200);  // 현장 앱도 현황을 봄
@@ -216,7 +230,7 @@ test('v1 데이터베이스를 v2로 옮겨도 기존 점검·사진이 남는�
   const out = spawnSync(process.execPath, ['--no-warnings=ExperimentalWarning', '-e', script], { encoding: 'utf8' });
   assert.equal(out.status, 0, out.stderr);
   const r = JSON.parse(out.stdout.trim().split('\n').pop());
-  assert.equal(r.version, 2);
+  assert.equal(r.version, 3);
   assert.deepEqual({ ...r.photo }, { item_id: 1, slot_id: null, caption: '설명' });
   assert.deepEqual({ ...r.item }, { result: '양호', result_type: 'ok_bad' });
   assert.equal(r.fk, 0);

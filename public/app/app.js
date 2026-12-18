@@ -1,10 +1,12 @@
 // maru 현장점검 — 현장직원용 앱
 // 흐름: 진행 중인 회차 → 지점 → 장비 → 점검표 입력 + 사진첩 칸 연속 촬영 → 제출
+// 입력과 사진은 먼저 휴대폰에 저장되고(offline.js) 신호가 있을 때 차례로 서버에 전송된다.
 'use strict';
 
 const root = document.getElementById('root');
 const state = { me: null };
 const STAMP_KEY = 'maru.stamp';
+const ME_KEY = 'maru.me';
 const stampOn = () => localStorage.getItem(STAMP_KEY) !== '0';
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/app/sw.js').catch(() => {});
@@ -14,7 +16,13 @@ function go(hash) { location.hash = hash; }
 window.addEventListener('hashchange', route);
 
 async function boot() {
-  try { state.me = await api('/api/me'); } catch { state.me = null; }
+  try {
+    state.me = await api('/api/me');
+    localStorage.setItem(ME_KEY, JSON.stringify(state.me));
+  } catch (e) {
+    // 신호가 없으면 마지막 로그인 정보로 계속 (서버 세션은 30일 유지)
+    state.me = e.status === undefined ? JSON.parse(localStorage.getItem(ME_KEY) || 'null') : null;
+  }
   route();
 }
 
@@ -23,48 +31,23 @@ function route() {
   const [, page, id] = location.hash.split('/');
   if (page === 'new') return newView();
   if (page === 'r' && id) return roundView(Number(id));
-  if (page === 'i' && id) return detailView(Number(id));
+  if (page === 'i' && id) return detailView(/^\d+$/.test(id) ? Number(id) : decodeURIComponent(id));
+  if (page === 'sync') return syncView();
   return homeView();
 }
 
-function topBar(title, sub, left, right) {
-  return h('header.top', left, h('h1', title, sub ? h('span.sub', sub) : null), right);
+// 위쪽 막대: 신호 상태와 보낼 자료 수를 항상 보여 준다
+function topBar(title, sub, left) {
+  const net = h('button.net', { onclick: () => go('#/sync') });
+  const off = Offline.on(({ pending, failed, online }) => {
+    net.hidden = online && !pending && !failed;
+    net.className = 'net' + (failed ? ' bad' : !online ? ' off' : '');
+    net.textContent = failed ? `전송 실패 ${failed}` : !online ? (pending ? `신호 없음 · 대기 ${pending}` : '신호 없음') : `전송 중 ${pending}`;
+  });
+  window.addEventListener('hashchange', off, { once: true });
+  return h('header.top', left, h('h1', title, sub ? h('span.sub', sub) : null), net);
 }
-
-// ───── 업로드 대기열 (한 장씩 순서대로, 실패하면 눌러서 다시) ─────
-const Uploads = (() => {
-  const queue = [];
-  let busy = false;
-  const listeners = new Set();
-  const count = () => queue.length + (busy ? 1 : 0);
-  const notify = () => listeners.forEach((fn) => fn(count()));
-  async function pump() {
-    if (busy) return;
-    busy = true;
-    while (queue.length) {
-      const job = queue.shift();
-      notify();
-      try {
-        const fd = new FormData();
-        fd.append('photo', job.blob, 'photo.jpg');
-        for (const [k, v] of Object.entries(job.fields || {})) if (v != null) fd.append(k, v);
-        const r = await api(job.url, { method: 'POST', form: fd });
-        if (job.onDone) await job.onDone(r);
-      } catch (e) {
-        if (job.onFail) job.onFail(e, () => { queue.push(job); pump(); });
-      }
-    }
-    busy = false;
-    notify();
-  }
-  return {
-    add(job) { queue.push(job); notify(); pump(); },
-    pending: count,
-    on(fn) { listeners.add(fn); fn(count()); return () => listeners.delete(fn); },
-  };
-})();
-
-window.addEventListener('beforeunload', (e) => { if (Uploads.pending()) { e.preventDefault(); e.returnValue = ''; } });
+const backBtn = (hash) => h('button', { onclick: () => go(hash) }, '‹');
 
 // ───── 로그인 ─────
 function loginView() {
@@ -76,8 +59,9 @@ function loginView() {
       const fd = new FormData(form);
       try {
         state.me = await api('/api/login', { method: 'POST', body: { username: fd.get('username'), password: fd.get('password') } });
+        localStorage.setItem(ME_KEY, JSON.stringify(state.me));
         route();
-      } catch (ex) { err.textContent = ex.message; }
+      } catch (ex) { err.textContent = ex.status === undefined ? '신호가 없어 로그인할 수 없습니다.' : ex.message; }
     },
   },
   h('label.field', h('span', '아이디'), h('input', { type: 'text', name: 'username', autocomplete: 'username', autocapitalize: 'off', required: true })),
@@ -92,100 +76,152 @@ function loginView() {
 }
 
 async function logout() {
+  if (Offline.counts.pending && !confirm(`아직 보내지 못한 자료가 ${Offline.counts.pending}건 있습니다. 휴대폰에 남아 있다가 다시 로그인하면 전송됩니다. 로그아웃할까요?`)) return;
   await api('/api/logout', { method: 'POST' }).catch(() => {});
   state.me = null;
+  localStorage.removeItem(ME_KEY);
   go('#');
   route();
 }
+
+const cachedNote = (r) => (r && r.cached ? h('div.cached', `신호가 없어 ${new Date(r.at).toLocaleString('ko-KR')}에 받아 둔 자료를 보여 줍니다.`) : null);
 
 // ───── 홈: 진행 중인 회차 + 내 점검 ─────
 async function homeView() {
   const rounds = h('div');
   const list = h('div', h('div.empty', '불러오는 중…'));
+  const note = h('div');
   render(
-    topBar('maru 현장점검', `${state.me.name} · ${ROLE_NAMES[state.me.role]}`, null, h('button', { onclick: logout }, '로그아웃')),
-    h('main', rounds, h('h2.sec', '내 점검'), list),
+    topBar('maru 현장점검', `${state.me.name} · ${ROLE_NAMES[state.me.role]}`, h('button', { onclick: logout }, '로그아웃')),
+    h('main', note, rounds, h('h2.sec', '내 점검'), list),
     h('button.btn.primary.fab', { onclick: () => go('#/new') }, '+ 회차 없이 점검 시작'),
   );
   try {
-    const [rs, rows] = await Promise.all([api('/api/rounds'), api('/api/inspections?limit=50')]);
-    if (rs.length) {
-      rounds.replaceChildren(h('h2.sec', '진행 중인 점검 회차'), ...rs.map((r) => h('button.card.round-card', { onclick: () => go(`#/r/${r.id}`) },
+    const [rs, rows] = await Promise.all([Offline.get('/api/rounds'), Offline.get('/api/inspections?limit=50')]);
+    note.replaceChildren(cachedNote(rs) || '');
+    if (rs.data.length) {
+      rounds.replaceChildren(h('h2.sec', '진행 중인 점검 회차'), ...rs.data.map((r) => h('button.card.round-card', { onclick: () => go(`#/r/${r.id}`) },
         h('div.row1', h('span.site', r.name), h('span.badge.draft', r.kind === 'emergency' ? '긴급보수' : '정기점검')),
         h('div.meta', [r.client, r.project_name].filter(Boolean).join(' · ')))));
     }
-    if (!rows.length) { list.replaceChildren(h('div.empty', '아직 점검이 없습니다.', h('br'), rs.length ? '위의 회차를 눌러 시작하세요.' : '아래 버튼으로 시작하세요.')); return; }
-    list.replaceChildren(...rows.map(inspCard));
-  } catch (e) { list.replaceChildren(h('div.empty', e.message)); if (e.status === 401) { state.me = null; route(); } }
+    const all = [...await localDrafts(), ...rows.data];
+    if (!all.length) { list.replaceChildren(h('div.empty', '아직 점검이 없습니다.', h('br'), rs.data.length ? '위의 회차를 눌러 시작하세요.' : '아래 버튼으로 시작하세요.')); return; }
+    list.replaceChildren(...all.map(inspCard));
+  } catch (e) {
+    list.replaceChildren(h('div.empty', e.message));
+    if (e.status === 401) { state.me = null; route(); }
+  }
+}
+
+// 신호 없이 시작해서 아직 서버에서 받아 오지 못한 점검
+async function localDrafts() {
+  const rows = await Offline.idb.all('cache');
+  return rows.filter((c) => c.key.startsWith('insp:t-')).map((c) => ({ ...c.data, item_count: c.data.items.length, local: true }));
 }
 
 function inspCard(r) {
-  const pct = r.item_count ? Math.round((r.done_count / r.item_count) * 100) : 0;
+  const pct = r.item_count ? Math.round(((r.done_count || 0) / r.item_count) * 100) : 0;
   return h('button.card.insp-card', { onclick: () => go(`#/i/${r.id}`) },
     h('div.row1', h('span.site', [r.site_name, r.equipment_name].filter(Boolean).join(' · ')),
-      h('span.badge.' + r.status, r.status === 'draft' ? '작성중' : '제출완료')),
+      r.local ? h('span.badge.draft', '휴대폰에 저장됨') : h('span.badge.' + r.status, r.status === 'draft' ? '작성중' : '제출완료')),
     h('div.meta', `${r.inspect_date} · ${r.template_name}`),
-    h('div.meta', `사진 ${r.photo_count}장`, r.bad_count ? h('span.badge.bad', { style: { marginLeft: '6px' } }, `불량 ${r.bad_count}`) : null),
-    h('div.progress', h('i', { style: { width: pct + '%' } })));
+    r.local ? null : h('div.meta', `사진 ${r.photo_count}장`, r.bad_count ? h('span.badge.bad', { style: { marginLeft: '6px' } }, `불량 ${r.bad_count}`) : null),
+    r.local ? null : h('div.progress', h('i', { style: { width: pct + '%' } })));
 }
 
 // ───── 회차: 지점 > 장비 ─────
 async function roundView(id) {
   const main = h('main', h('div.empty', '불러오는 중…'));
-  render(topBar('점검 회차', null, h('button', { onclick: () => go('#') }, '‹')), main);
-  let board;
-  try { board = await api(`/api/rounds/${id}/board`); } catch (e) { main.replaceChildren(h('div.empty', e.message)); return; }
-  const { round, summary, sites } = board;
+  render(topBar('점검 회차', null, backBtn('#')), main);
+  let res;
+  try { res = await Offline.get(`/api/rounds/${id}/board`); } catch (e) { main.replaceChildren(h('div.empty', e.message)); return; }
+  const { round, summary, sites } = res.data;
+  if (!res.cached) prefetchRound(res.data);
+  const locals = (await localDrafts()).filter((d) => d.round_id === round.id);
+
   const box = h('div');
   const q = h('input', { type: 'search', placeholder: '지점·장비 찾기', style: { marginBottom: '12px' }, oninput: () => {
     const t = q.value.trim();
     [...box.children].forEach((el) => { el.hidden = !!t && !el.dataset.text.includes(t); });
   } });
 
-  const status = (list) => {
-    const mine = list.find((i) => i.inspector_id === state.me.id) || list[0];
+  const status = (e) => {
+    if (locals.some((d) => d.equipment_id === e.id)) return h('span.badge.draft', '휴대폰에 저장됨');
+    const mine = e.inspections.find((i) => i.inspector_id === state.me.id) || e.inspections[0];
     if (!mine) return h('span.badge', '미착수');
     return h('span.badge.' + mine.status, mine.status === 'draft' ? '작성중' : '제출');
   };
-  const openEquipment = async (eq) => {
+  const openEquipment = async (site, eq) => {
+    const local = locals.find((d) => d.equipment_id === eq.id);
+    if (local) return go(`#/i/${local.id}`);
     const mine = eq.inspections.find((i) => i.inspector_id === state.me.id);
     if (mine) return go(`#/i/${mine.id}`);
     if (eq.inspections.length && !confirm(`${eq.inspections[0].inspector_name}님이 이미 이 장비 점검을 시작했습니다. 따로 하나 더 만들까요?`)) return;
     if (!eq.template_id) { toast('이 장비에 점검 양식이 지정되지 않았습니다. 사무실에 요청하세요.', 'err'); return; }
     try {
-      const r = await api('/api/inspections', { method: 'POST', body: { equipment_id: eq.id, round_id: round.id } });
-      go(`#/i/${r.id}`);
+      const tmp = await startInspection({ site, equipment: eq, round, templateId: eq.template_id, resultStyle: round.result_style,
+        body: { equipment_id: eq.id, round_id: round.id } });
+      go(`#/i/${tmp}`);
     } catch (e) { toast(e.message, 'err'); }
   };
 
   box.replaceChildren(...sites.map((s) => h('div.card.site-card', { 'data-text': [s.name, s.code, ...s.equipment.map((e) => e.name)].join(' ') },
     h('div.row1', h('span.site', s.name), s.code ? h('span.muted', s.code) : null),
     s.address ? h('div.meta', s.address) : null,
-    s.equipment.length ? h('div.eq-list', s.equipment.map((e) => h('button.eq', { onclick: () => openEquipment(e) },
-      h('span.eq-name', e.name, e.location ? h('small', ` · ${e.location}`) : null), status(e.inspections))))
+    s.equipment.length ? h('div.eq-list', s.equipment.map((e) => h('button.eq', { onclick: () => openEquipment(s, e) },
+      h('span.eq-name', e.name, e.location ? h('small', ` · ${e.location}`) : null), status(e))))
       : h('div.meta', '등록된 장비가 없습니다.'))));
 
   const pct = summary.equipment ? Math.round((summary.done / summary.equipment) * 100) : 0;
   render(
-    topBar(round.name, round.project_name, h('button', { onclick: () => go('#') }, '‹')),
-    h('main',
+    topBar(round.name, round.project_name, backBtn('#')),
+    h('main', cachedNote(res),
       h('div.card.sum',
         h('div.sum-row', h('div', h('b', summary.done), ' 제출'), h('div', h('b', summary.draft), ' 작성중'), h('div', h('b', summary.todo), ' 미착수')),
-        h('div.progress', h('i', { style: { width: pct + '%' } }))),
+        h('div.progress', h('i', { style: { width: pct + '%' } })),
+        res.cached ? null : h('div.meta', { style: { marginTop: '8px' } }, '이 회차의 양식과 내 점검을 휴대폰에 받아 두었습니다. 신호가 없어도 점검할 수 있습니다.')),
       q, box));
+}
+
+// 신호 있을 때 회차를 열면: 양식과 내 점검을 받아 둔다 (산속·저수지 대비)
+async function prefetchRound(board) {
+  try {
+    await Offline.get('/api/templates');
+    const mine = board.sites.flatMap((s) => [...s.inspections, ...s.equipment.flatMap((e) => e.inspections)]).filter((i) => i.inspector_id === state.me.id);
+    for (const i of mine) await Offline.get(`/api/inspections/${i.id}`).catch(() => {});
+  } catch { /* 다음에 다시 */ }
+}
+
+// 점검 시작: 휴대폰에 임시 점검을 만들고, 서버에 만드는 일은 보낼 자료로 넣는다
+async function startInspection({ site, equipment, round, templateId, resultStyle, body, date, memo }) {
+  const tpls = (await Offline.get('/api/templates')).data;
+  const tpl = tpls.find((t) => t.id === Number(templateId));
+  if (!tpl) throw new Error('양식을 휴대폰에 받아 두지 못했습니다. 신호가 있는 곳에서 회차를 한 번 열어 주세요.');
+  const tmp = `t-${Offline.uid()}`;
+  const snap = {
+    id: tmp, tmp: true, status: 'draft', can_edit: true, result_style: resultStyle || 'ox',
+    site_id: site.id, site_name: site.name,
+    equipment_id: equipment ? equipment.id : null, equipment_name: equipment ? equipment.name : null, equipment_location: equipment ? equipment.location : '',
+    round_id: round ? round.id : null, round_name: round ? round.name : null,
+    template_name: tpl.name, layout: tpl.layout, inspect_date: date || todayStr(), memo: memo || '', inspector_name: state.me.name,
+    items: tpl.items.map((it, i) => ({ sort: i + 1, group_name: it.group_name, name: it.name, result_type: it.result_type, unit: it.unit, min: it.min, max: it.max, result: '', value: '', note: '', photos: [] })),
+    slots: tpl.slots.map((s, i) => ({ sort: i + 1, caption: s.caption, photos: [] })),
+  };
+  await Offline.putCache(`insp:${tmp}`, snap);
+  await Offline.enqueue({ type: 'create', insp: tmp, body: { ...body, template_id: tpl.id, inspect_date: snap.inspect_date, memo: snap.memo } });
+  return tmp;
 }
 
 // ───── 회차 없이 점검 시작 ─────
 async function newView() {
-  const back = h('button', { onclick: () => go('#') }, '‹ 목록');
   const main = h('main', h('div.empty', '불러오는 중…'));
-  render(topBar('새 점검', null, back), main);
-  const [sites, tpls] = await Promise.all([api('/api/sites'), api('/api/templates')]);
+  render(topBar('새 점검', null, backBtn('#')), main);
+  let sites, tpls;
+  try { [sites, tpls] = (await Promise.all([Offline.get('/api/sites'), Offline.get('/api/templates')])).map((r) => r.data); } catch (e) { main.replaceChildren(h('div.empty', e.message)); return; }
   if (!sites.length) { main.replaceChildren(h('div.empty', '등록된 현장이 없습니다. 사무실에 현장 등록을 요청하세요.')); return; }
   const err = h('div.error');
   const preview = h('div.muted', { style: { fontSize: '13px', marginTop: '-6px', marginBottom: '14px' } });
-  const tplSel = h('select', { name: 'template_id', required: true, onchange: () => showItems() },
-    tpls.map((t) => h('option', { value: t.id }, t.name)));
+  const tplSel = h('select', { name: 'template_id', required: true, onchange: () => showItems() }, tpls.map((t) => h('option', { value: t.id }, t.name)));
   const showItems = () => {
     const t = tpls.find((x) => String(x.id) === tplSel.value);
     preview.textContent = t ? `점검 항목 ${t.items.length}개 · 사진첩 ${t.slots.length}칸` : '';
@@ -193,9 +229,12 @@ async function newView() {
   const form = h('form.card', {
     onsubmit: async (e) => {
       e.preventDefault();
+      const v = Object.fromEntries(new FormData(form));
+      const site = sites.find((s) => String(s.id) === v.site_id);
       try {
-        const r = await api('/api/inspections', { method: 'POST', body: Object.fromEntries(new FormData(form)) });
-        go(`#/i/${r.id}`);
+        const tmp = await startInspection({ site, templateId: v.template_id, resultStyle: site.result_style, date: v.inspect_date, memo: v.memo,
+          body: { site_id: site.id } });
+        go(`#/i/${tmp}`);
       } catch (ex) { err.textContent = ex.message; }
     },
   },
@@ -211,31 +250,64 @@ async function newView() {
   showItems();
 }
 
+// ───── 점검 불러오기: 서버(또는 받아 둔 것) + 아직 안 보낸 자료를 덮어쓴다 ─────
+async function loadInspection(key) {
+  let insp; let cached = null;
+  if (Offline.isTmp(key)) {
+    const real = await Offline.realId(key);
+    if (real) {
+      try { await Offline.get(`/api/inspections/${real}`); location.replace(`#/i/${real}`); return null; } catch { /* 임시 점검으로 계속 */ }
+    }
+    insp = await Offline.getCache(`insp:${key}`);
+    if (!insp) throw new Error('휴대폰에 이 점검이 없습니다.');
+  } else {
+    const r = await Offline.get(`/api/inspections/${key}`);
+    insp = r.data; cached = r;
+  }
+  // 이 점검에 걸린 보낼 자료 (임시 번호로 쌓인 것 포함)
+  const ids = await Offline.idb.all('ids');
+  const aliases = new Set([String(key), ...ids.filter((m) => String(m.real) === String(key) || m.tmp === key).flatMap((m) => [m.tmp, String(m.real)])]);
+  const ops = (await Offline.idb.all('ops')).filter((o) => aliases.has(String(o.insp))).sort((a, b) => a.seq - b.seq);
+  const bySort = (list, sort) => list.find((x) => x.sort === sort);
+  for (const op of ops) {
+    if (op.type === 'insp') Object.assign(insp, op.body);
+    else if (op.type === 'item') { const it = bySort(insp.items, op.sort); if (it) Object.assign(it, op.body); }
+    else if (op.type === 'slot') { const s = bySort(insp.slots, op.sort); if (s) Object.assign(s, op.body); }
+    else if (op.type === 'slotPhoto') { const s = bySort(insp.slots, op.sort); if (s) s.photos = [{ local: op.blob, seq: op.seq, error: op.error }]; }
+    else if (op.type === 'itemPhoto') { const it = bySort(insp.items, op.sort); if (it) it.photos.push({ local: op.blob, seq: op.seq, error: op.error }); }
+    else if (op.type === 'deletePhoto') {
+      for (const x of [...insp.items, ...insp.slots]) x.photos = x.photos.filter((p) => p.id !== op.photoId);
+    } else if (op.type === 'deleteInsp') insp.deleted = true;
+  }
+  if (insp.status === 'submitted' && !['office', 'admin'].includes(state.me.role)) insp.can_edit = false;
+  insp.cachedInfo = cached;
+  return insp;
+}
+
 // ───── 점검 화면: 점검표 + 사진첩 ─────
-async function detailView(id) {
+async function detailView(key) {
   const main = h('main', h('div.empty', '불러오는 중…'));
-  render(topBar('점검', null, h('button', { onclick: () => go('#') }, '‹')), main);
+  render(topBar('점검', null, backBtn('#')), main);
   let insp;
-  try { insp = await api(`/api/inspections/${id}`); } catch (e) { main.replaceChildren(h('div.empty', e.message)); return; }
+  try { insp = await loadInspection(key); } catch (e) { main.replaceChildren(h('div.empty', e.message)); return; }
+  if (!insp) return;
+  if (insp.deleted) { main.replaceChildren(h('div.empty', '삭제한 점검입니다.')); return; }
   const editable = insp.can_edit;
   const labels = insp.result_style === 'normal' ? { 양호: '정상', 불량: '이상' } : { 양호: '양호', 불량: '불량' };
-  const back = () => go(insp.round_id ? `#/r/${insp.round_id}` : '#');
+  const backHash = insp.round_id ? `#/r/${insp.round_id}` : '#';
   const title = insp.equipment_name ? `${insp.site_name} · ${insp.equipment_name}` : insp.site_name;
-  const pendingBadge = h('span.pending', { hidden: true });
-  const off = Uploads.on((n) => { pendingBadge.hidden = !n; pendingBadge.textContent = `전송 ${n}장`; });
-  window.addEventListener('hashchange', off, { once: true });
+  const enqueue = (op) => Offline.enqueue({ insp: key, ...op });
+  const ctx = { insp, editable, labels, enqueue, stampFor: (caption) => (stampOn() ? [nowStamp(), title, caption] : null) };
 
   const stampChk = h('input', { type: 'checkbox', checked: stampOn(), onchange: (e) => localStorage.setItem(STAMP_KEY, e.target.checked ? '1' : '0') });
   const info = h('div.card.info-card',
     h('div.grid',
       h('div', h('div.k', '점검일'), insp.inspect_date),
-      h('div', h('div.k', '상태'), h('span.badge.' + insp.status, insp.status === 'draft' ? '작성중' : '제출완료')),
+      h('div', h('div.k', '상태'), insp.tmp ? h('span.badge.draft', '휴대폰에 저장됨') : h('span.badge.' + insp.status, insp.status === 'draft' ? '작성중' : '제출완료')),
       h('div', { style: { gridColumn: '1 / -1' } }, h('div.k', '양식'), insp.template_name)),
     editable ? h('label.toggle', stampChk, '사진에 촬영일시·지점명 표시') : null);
 
-  const stampFor = (caption) => (stampOn() ? [nowStamp(), title, caption] : null);
-
-  // 점검표: 그룹마다 묶고, 선택형 항목이 여럿이면 그룹 단위 "모두 양호" 버튼
+  // 점검표: 그룹마다 묶고, 선택형 항목이 여럿이면 그룹 단위 "모두 양호"
   const checklist = h('div');
   const groups = [];
   for (const it of insp.items) {
@@ -244,7 +316,7 @@ async function detailView(id) {
   }
   let no = 0;
   for (const g of groups) {
-    const cards = g.items.map((it) => itemCard(it, ++no, editable, labels, stampFor));
+    const cards = g.items.map((it) => itemCard(ctx, it, ++no));
     const okCount = g.items.filter((it) => (it.result_type || 'ok_bad') === 'ok_bad').length;
     checklist.append(h('div.group',
       g.name || okCount > 1 ? h('div.group-head', h('span', g.name || '점검 항목'),
@@ -252,33 +324,24 @@ async function detailView(id) {
       cards));
   }
 
-  const album = insp.slots.length ? albumSection(insp, editable, stampFor) : null;
-
+  const album = insp.slots.length ? albumSection(ctx) : null;
   const lockedMsg = !editable ? h('div.locked', '제출된 점검입니다. 수정이 필요하면 사무실에 요청하세요.') : null;
   const memo = h('textarea', { rows: 3, value: insp.memo, readOnly: !editable, placeholder: '점검 전체 특이사항',
-    onblur: async (e) => {
-      if (e.target.value === insp.memo) return;
-      insp.memo = e.target.value;
-      await api(`/api/inspections/${insp.id}`, { method: 'PUT', body: { memo: insp.memo } }).catch((x) => toast(x.message, 'err'));
-    } });
+    onblur: (e) => { if (e.target.value !== insp.memo) { insp.memo = e.target.value; enqueue({ type: 'insp', body: { memo: insp.memo } }); } } });
 
   const submitBtn = editable && insp.status === 'draft' ? h('button.btn.primary.fab', {
     onclick: async () => {
-      if (Uploads.pending()) { toast('아직 전송 중인 사진이 있습니다. 잠시 후 다시 누르세요.', 'err'); return; }
-      if (document.querySelector('.thumb.failed, .slot.failed')) { toast('전송 실패한 사진이 있습니다. 눌러서 다시 보내 주세요.', 'err'); return; }
-      const fresh = await api(`/api/inspections/${insp.id}`);
-      const blank = fresh.items.filter((it) => {
+      const blank = insp.items.filter((it) => {
         const t = it.result_type || 'ok_bad';
         return t === 'ok_bad' ? !it.result : t !== 'text' && !it.value;
       }).length;
-      const emptySlots = fresh.slots.filter((s) => !s.photos.length).length;
+      const emptySlots = insp.slots.filter((s) => !s.photos.length).length;
       const warn = [blank && `안 채운 항목 ${blank}개`, emptySlots && `사진이 없는 칸 ${emptySlots}개`].filter(Boolean).join(', ');
-      if (!confirm(warn ? `${warn}가 있습니다. 그래도 제출할까요?` : '점검을 제출할까요? 제출 후에는 사무실에서만 고칠 수 있습니다.')) return;
-      try {
-        await api(`/api/inspections/${insp.id}`, { method: 'PUT', body: { status: 'submitted' } });
-        toast('제출되었습니다.');
-        back();
-      } catch (e) { toast(e.message, 'err'); }
+      const tail = Offline.online ? '' : '\n\n신호가 없어 지금은 휴대폰에 저장되고, 신호가 잡히면 사진과 함께 차례로 전송됩니다.';
+      if (!confirm((warn ? `${warn}가 있습니다. 그래도 제출할까요?` : '점검을 제출할까요? 제출 후에는 사무실에서만 고칠 수 있습니다.') + tail)) return;
+      await enqueue({ type: 'insp', body: { status: 'submitted' } });
+      toast(Offline.online ? '제출했습니다.' : '제출을 휴대폰에 저장했습니다. 신호가 잡히면 전송됩니다.');
+      go(backHash);
     },
   }, '점검 제출') : null;
 
@@ -286,14 +349,15 @@ async function detailView(id) {
     style: { width: '100%' },
     onclick: async () => {
       if (!confirm('이 점검과 사진을 모두 삭제할까요?')) return;
-      await api(`/api/inspections/${insp.id}`, { method: 'DELETE' }).catch((e) => toast(e.message, 'err'));
-      back();
+      if (insp.tmp && !(await Offline.realId(key))) await Offline.dropInsp(key);
+      else await enqueue({ type: 'deleteInsp' });
+      go(backHash);
     },
   }, '점검 삭제') : null;
 
   root.replaceChildren(
-    topBar(title, insp.round_name || insp.inspect_date, h('button', { onclick: back }, '‹'), pendingBadge),
-    h('main', lockedMsg, info,
+    topBar(title, insp.round_name || insp.inspect_date, backBtn(backHash)),
+    h('main', cachedNote(insp.cachedInfo), lockedMsg, info,
       insp.items.length ? h('h2.sec', '점검표') : null, checklist,
       album,
       h('h2.sec', '특이사항'), h('div.card', memo),
@@ -301,18 +365,16 @@ async function detailView(id) {
     submitBtn || '');
 }
 
-function itemCard(it, no, editable, labels, stampFor) {
+function itemCard(ctx, it, no) {
+  const { editable, labels, enqueue, stampFor } = ctx;
   const type = it.result_type || 'ok_bad';
-  const card = h('div.card.item', { 'data-item': it.id });
-  const saveItem = async (body) => {
-    try { await api(`/api/items/${it.id}`, { method: 'PUT', body }); return true; } catch (e) { toast(e.message, 'err'); return false; }
-  };
+  const card = h('div.card.item');
+  const saveItem = (body) => { Object.assign(it, body); enqueue({ type: 'item', sort: it.sort, body }); };
   const markDone = () => card.classList.toggle('done', !!(type === 'ok_bad' ? it.result : it.value));
 
   // 조치사항·비고 (불량을 고르면 열림)
-  let lastNote = it.note;
   const note = h('textarea.note', { rows: 1, value: it.note, readOnly: !editable, placeholder: '조치사항 / 비고',
-    onblur: (e) => { if (e.target.value !== lastNote) { lastNote = e.target.value; saveItem({ note: lastNote }); } } });
+    onblur: (e) => { if (e.target.value !== it.note) saveItem({ note: e.target.value }); } });
   const noteBox = h('div', { hidden: !it.note && it.result !== '불량' }, note);
 
   let input;
@@ -320,10 +382,9 @@ function itemCard(it, no, editable, labels, stampFor) {
     const opts = type === 'ok_bad' ? [['양호', labels.양호], ['불량', labels.불량], ['해당없음', '해당없음']] : [['예', '예'], ['아니오', '아니오']];
     const field = type === 'ok_bad' ? 'result' : 'value';
     const set = (v) => {
-      it[field] = v;
       btns.forEach((b) => b.classList.toggle('on', b.dataset.v === v));
-      markDone();
       saveItem({ [field]: v });
+      markDone();
       if (v === '불량') { noteBox.hidden = false; note.focus(); }
     };
     const btns = opts.map(([v, text]) => h('button', {
@@ -334,12 +395,13 @@ function itemCard(it, no, editable, labels, stampFor) {
     input = h('div.results' + (type === 'yes_no' ? '.two' : ''), btns);
   } else if (type === 'number') {
     const range = it.min != null || it.max != null ? `${it.min ?? ''}~${it.max ?? ''}${it.unit || ''}` : '';
-    const hint = h('div.hint', range ? `정상 ${range}` : '');
+    const hint = h('div.hint');
     const el = h('input.num', { type: 'text', inputMode: 'decimal', value: it.value, readOnly: !editable, placeholder: '값 입력',
       oninput: (e) => check(e.target.value),
-      onblur: async (e) => {
+      onblur: (e) => {
         const v = e.target.value.trim().replace(',', '.');
-        if (v !== it.value && await saveItem({ value: v })) { it.value = v; markDone(); }
+        if (v !== '' && !Number.isFinite(Number(v))) { toast('숫자를 입력하세요.', 'err'); return; }
+        if (v !== it.value) { saveItem({ value: v }); markDone(); }
       } });
     const check = (v) => {
       const out = v !== '' && ((it.min != null && Number(v) < it.min) || (it.max != null && Number(v) > it.max));
@@ -350,24 +412,26 @@ function itemCard(it, no, editable, labels, stampFor) {
     input = h('div', h('div.num-row', el, it.unit ? h('span.unit', it.unit) : null), hint);
   } else if (type === 'date') {
     input = h('input', { type: 'date', value: /^\d{4}-\d{2}-\d{2}$/.test(it.value) ? it.value : '', readOnly: !editable,
-      onchange: async (e) => { if (await saveItem({ value: e.target.value })) { it.value = e.target.value; markDone(); } } });
+      onchange: (e) => { saveItem({ value: e.target.value }); markDone(); } });
   } else {
     input = h('textarea.note', { rows: 2, value: it.value, readOnly: !editable, placeholder: '내용 입력',
-      onblur: async (e) => { if (e.target.value !== it.value && await saveItem({ value: e.target.value })) { it.value = e.target.value; markDone(); } } });
+      onblur: (e) => { if (e.target.value !== it.value) { saveItem({ value: e.target.value }); markDone(); } } });
   }
 
   // 항목 사진 (선택)
   const thumbs = h('div.thumbs');
-  it.photos.forEach((p) => thumbs.append(photoThumb(p, editable, it.name)));
+  const paintThumbs = () => thumbs.replaceChildren(...it.photos.map((p) => photoThumb(p, editable, it.name, async () => {
+    if (p.seq) await Offline.dropOp(p.seq); else await enqueue({ type: 'deletePhoto', photoId: p.id });
+    it.photos = it.photos.filter((x) => x !== p);
+    paintThumbs();
+  })));
+  paintThumbs();
   const shootItem = async () => {
-    const files = await Camera.nativeShot();
-    for (const f of files) {
+    for (const f of await Camera.nativeShot()) {
       const blob = await resizeImage(f, { stamp: stampFor(it.name) });
-      const el = pendingThumb(blob);
-      thumbs.append(el);
-      Uploads.add({ url: `/api/items/${it.id}/photos`, blob, fields: { taken_at: Camera.localIso() },
-        onDone: (r) => { el.replaceWith(photoThumb({ id: r.id }, editable, it.name)); },
-        onFail: (e, retry) => failThumb(el, e, retry) });
+      const op = await enqueue({ type: 'itemPhoto', sort: it.sort, blob, fields: { taken_at: Camera.localIso() } });
+      it.photos.push({ local: blob, seq: op.seq });
+      paintThumbs();
     }
   };
 
@@ -382,42 +446,33 @@ function itemCard(it, no, editable, labels, stampFor) {
   return card;
 }
 
-function photoThumb(photo, editable, alt) {
-  const src = `/api/photos/${photo.id}/file?v=${encodeURIComponent(photo.edited_at || '')}`;
-  const t = h('div.thumb',
+const photoSrc = (p) => (p.local ? (p.url || (p.url = URL.createObjectURL(p.local))) : `/api/photos/${p.id}/file?v=${encodeURIComponent(p.edited_at || '')}`);
+
+function photoThumb(photo, editable, alt, onDelete) {
+  const src = photoSrc(photo);
+  return h('div.thumb' + (photo.local ? (photo.error ? '.failed' : '.uploading') : ''),
     h('img', { src, loading: 'lazy', alt, onclick: () => viewer(src) }),
     editable ? h('button.del', {
       title: '삭제',
-      onclick: async (e) => {
-        e.stopPropagation();
-        if (!confirm('이 사진을 삭제할까요?')) return;
-        try { await api(`/api/photos/${photo.id}`, { method: 'DELETE' }); t.remove(); } catch (ex) { toast(ex.message, 'err'); }
-      },
+      onclick: (e) => { e.stopPropagation(); if (confirm('이 사진을 삭제할까요?')) onDelete(); },
     }, '×') : null);
-  return t;
-}
-function pendingThumb(blob) { return h('div.thumb.uploading', h('img', { src: URL.createObjectURL(blob), alt: '' })); }
-function failThumb(el, e, retry) {
-  el.className = 'thumb failed';
-  el.onclick = () => { el.onclick = null; el.className = 'thumb uploading'; retry(); };
-  toast(`전송 실패: ${e.message}`, 'err');
 }
 
 // 사진첩: 칸마다 한 장. 빈 칸을 누르면 그 칸부터 연속 촬영, 찍힌 칸을 누르면 메뉴
-function albumSection(insp, editable, stampFor) {
+function albumSection(ctx) {
+  const { insp, editable, enqueue, stampFor } = ctx;
   const grid = h('div.album');
   const slots = insp.slots.map((s) => ({ ...s, filled: s.photos.length > 0 }));
   const tiles = new Map();
-  const photoSrc = (p) => `/api/photos/${p.id}/file?v=${encodeURIComponent(p.edited_at || '')}`;
 
   const paintTile = (s) => {
-    const tile = tiles.get(s.id);
+    const tile = tiles.get(s.sort);
     const photo = s.photos[s.photos.length - 1];
-    const src = s.localUrl || (photo && photoSrc(photo));
-    tile.className = 'slot' + (src ? ' filled' : '') + (s.state ? ` ${s.state}` : '');
+    const src = photo ? photoSrc(photo) : null;
+    const waiting = photo && photo.local && !photo.sent;
+    tile.className = 'slot' + (src ? ' filled' : '') + (waiting ? (photo.error ? ' failed' : ' uploading') : '');
     tile.replaceChildren(
-      h('div.slot-img', src ? h('img', { src, loading: 'lazy', alt: s.caption }) : h('span.slot-plus', editable ? '📷' : '사진 없음'),
-        s.photos.length > 1 ? h('span.slot-count', `${s.photos.length}장`) : null),
+      h('div.slot-img', src ? h('img', { src, loading: 'lazy', alt: s.caption }) : h('span.slot-plus', editable ? '📷' : '사진 없음')),
       h('div.slot-cap', s.caption));
   };
 
@@ -426,34 +481,30 @@ function albumSection(insp, editable, stampFor) {
     slots,
     startIndex,
     stampLines: (s) => stampFor(s.caption),
-    onShot: (s, blob, meta) => uploadTo(s, blob, meta),
+    onShot: (s, blob, meta) => putPhoto(s, blob, meta),
   });
 
-  // 칸에는 한 장만 둔다: 다시 찍으면 새 사진이 올라간 뒤 예전 사진을 지운다
-  const uploadTo = (s, blob, meta) => {
-    const replacing = s.photos.slice();
-    s.localUrl = URL.createObjectURL(blob);
+  // 칸에는 한 장만: 같은 칸의 아직 안 보낸 사진은 버리고, 서버 사진은 새 사진으로 바꾼다(replace)
+  const putPhoto = async (s, blob, meta) => {
+    for (const p of s.photos) if (p.seq && !p.sent) await Offline.dropOp(p.seq);
+    const op = await enqueue({ type: 'slotPhoto', sort: s.sort, blob, fields: { taken_at: meta.taken_at, lat: meta.lat, lng: meta.lng } });
+    s.photos = [{ local: blob, seq: op.seq }];
     s.filled = true;
-    s.state = 'uploading';
     paintTile(s);
-    Uploads.add({ url: `/api/slots/${s.id}/photos`, blob, fields: { taken_at: meta.taken_at, lat: meta.lat, lng: meta.lng },
-      onDone: async (r) => {
-        for (const p of replacing) await api(`/api/photos/${p.id}`, { method: 'DELETE' }).catch(() => {});
-        s.photos = [{ id: r.id, edited_at: '' }];
-        s.state = '';
-        paintTile(s);
-      },
-      onFail: (e, retry) => {
-        s.state = 'failed';
-        paintTile(s);
-        tiles.get(s.id).onclick = () => { s.state = 'uploading'; paintTile(s); bindTile(s); retry(); };
-        toast(`전송 실패: ${e.message}`, 'err');
-      } });
   };
+  // 전송이 끝난 칸은 "전송 중" 표시를 지운다
+  const off = Offline.on(async () => {
+    const live = new Set((await Offline.idb.all('ops')).map((o) => o.seq));
+    for (const s of slots) {
+      const p = s.photos[0];
+      if (p && p.seq && !p.sent && !live.has(p.seq)) { p.sent = true; paintTile(s); }
+    }
+  });
+  window.addEventListener('hashchange', off, { once: true });
 
   const menu = (s, i) => {
     const photo = s.photos[s.photos.length - 1];
-    const src = s.localUrl || (photo && photoSrc(photo));
+    const src = photo ? photoSrc(photo) : null;
     const sheet = h('div.sheet-back', { onclick: (e) => { if (e.target === sheet) sheet.remove(); } },
       h('div.sheet',
         h('div.sheet-title', s.caption),
@@ -463,43 +514,59 @@ function albumSection(insp, editable, stampFor) {
           h('button.btn', { onclick: async () => {
             sheet.remove();
             const files = await Camera.nativeShot(true);
-            if (files[0]) uploadTo(s, await resizeImage(files[0], { stamp: stampFor(s.caption) }), { taken_at: Camera.localIso() });
+            if (files[0]) putPhoto(s, await resizeImage(files[0], { stamp: stampFor(s.caption) }), { taken_at: Camera.localIso() });
           } }, '앨범에서 고르기'),
-          h('button.btn', { onclick: async () => {
+          h('button.btn', { onclick: () => {
             const cap = prompt('칸 이름 (엑셀 캡션)', s.caption);
             if (!cap || cap === s.caption) return;
-            try { await api(`/api/slots/${s.id}`, { method: 'PUT', body: { caption: cap } }); s.caption = cap; paintTile(s); sheet.remove(); } catch (e) { toast(e.message, 'err'); }
+            s.caption = cap;
+            enqueue({ type: 'slot', sort: s.sort, body: { caption: cap } });
+            paintTile(s); sheet.remove();
           } }, '칸 이름 바꾸기'),
-          photo ? h('button.btn.danger.ghost', { onclick: async () => {
+          photo && (photo.id || !photo.sent) ? h('button.btn.danger.ghost', { onclick: async () => {
             if (!confirm('이 칸의 사진을 지울까요?')) return;
-            for (const p of s.photos) await api(`/api/photos/${p.id}`, { method: 'DELETE' }).catch(() => {});
-            s.photos = []; s.filled = false; s.localUrl = null; s.thumb = null; paintTile(s); sheet.remove();
+            for (const p of s.photos) { if (p.seq && !p.sent) await Offline.dropOp(p.seq); else if (p.id) await enqueue({ type: 'deletePhoto', photoId: p.id }); }
+            s.photos = []; s.filled = false; s.thumb = null; paintTile(s); sheet.remove();
           } }, '사진 지우기') : null,
         ] : null,
         h('button.btn.ghost', { onclick: () => sheet.remove() }, '닫기')));
     document.body.append(sheet);
   };
 
-  const bindTile = (s) => {
-    const i = slots.indexOf(s);
-    tiles.get(s.id).onclick = () => {
-      if (editable && !s.filled) startCamera(i);
-      else menu(s, i);
-    };
-  };
-
-  for (const s of slots) {
-    const tile = h('button.slot');
-    tiles.set(s.id, tile);
+  slots.forEach((s, i) => {
+    const tile = h('button.slot', { onclick: () => { if (editable && !s.filled) startCamera(i); else menu(s, i); } });
+    tiles.set(s.sort, tile);
     paintTile(s);
-    bindTile(s);
     grid.append(tile);
-  }
+  });
   const firstEmpty = () => Math.max(0, slots.findIndex((s) => !s.filled));
   return h('div',
     h('div.sec-row', h('h2.sec', `사진첩 (${slots.length}칸)`),
       editable ? h('button.btn.sky.small', { onclick: () => startCamera(firstEmpty()) }, '📷 연속 촬영') : null),
     grid);
+}
+
+// ───── 보낼 자료 현황 ─────
+async function syncView() {
+  const main = h('main');
+  render(topBar('전송 현황', null, backBtn('#')), main);
+  const names = { create: '점검 만들기', item: '점검 항목', insp: '점검 정보', slot: '칸 이름', slotPhoto: '사진첩 사진', itemPhoto: '항목 사진', deletePhoto: '사진 지우기', deleteInsp: '점검 지우기' };
+  const paint = async () => {
+    const ops = await Offline.idb.all('ops');
+    const failed = ops.filter((o) => o.error);
+    main.replaceChildren(
+      h('div.card',
+        h('p', Offline.online ? '서버와 연결되어 있습니다.' : '신호가 없습니다. 신호가 잡히면 자동으로 보냅니다.'),
+        h('p', `보낼 자료 ${ops.length - failed.length}건 · 실패 ${failed.length}건`),
+        h('button.btn.primary', { style: { width: '100%' }, onclick: () => Offline.retryFailed() }, '지금 다시 보내기')),
+      failed.length ? h('h2.sec', '서버가 받지 않은 자료') : null,
+      failed.map((o) => h('div.card',
+        h('div', h('b', names[o.type] || o.type), ` · ${new Date(o.at).toLocaleString('ko-KR')}`),
+        h('div.meta', o.error),
+        h('button.btn.danger.ghost', { onclick: async () => { if (confirm('이 자료를 버릴까요? 되돌릴 수 없습니다.')) await Offline.dropOp(o.seq); } }, '버리기'))));
+  };
+  const off = Offline.on(() => paint());
+  window.addEventListener('hashchange', off, { once: true });
 }
 
 function viewer(src) {

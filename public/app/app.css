@@ -128,3 +128,9 @@ body.cam-open { overflow: hidden; }
 .item .results { margin-bottom: 0; }
 .item-tools { margin-top: 2px; }
 .item-tools .link { padding: 6px 0 0; }
+
+/* 3단계: 신호·전송 상태 */
+.net { margin-left: auto; border: 0; border-radius: 999px; padding: 5px 10px; font-size: 12px; font-weight: 600; background: #e0ecff; color: #12324f; white-space: nowrap; }
+.net.off { background: #fff1c2; color: #6b4d00; }
+.net.bad { background: #ffd9d6; color: #8a1c12; }
+.cached { background: #fff8e1; border: 1px solid #f0d78c; color: #6b4d00; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; font-size: 13px; }

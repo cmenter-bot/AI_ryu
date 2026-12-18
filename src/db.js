@@ -216,6 +216,19 @@ PRAGMA user_version = 2;
 }
 migrate();
 
+// v3: 휴대폰에서 다시 보낸 같은 요청을 한 번만 저장하기 위한 키
+function migrate3() {
+  if (db.prepare('PRAGMA user_version').get().user_version >= 3) return;
+  db.exec(`BEGIN;
+ALTER TABLE inspections ADD COLUMN client_key TEXT;
+CREATE UNIQUE INDEX idx_insp_client_key ON inspections(client_key) WHERE client_key IS NOT NULL;
+ALTER TABLE photos ADD COLUMN client_key TEXT;
+CREATE UNIQUE INDEX idx_photos_client_key ON photos(client_key) WHERE client_key IS NOT NULL;
+PRAGMA user_version = 3;
+COMMIT;`);
+}
+migrate3();
+
 // 최초 실행 시 기본 데이터
 function seed() {
   const count = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;

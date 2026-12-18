@@ -271,7 +271,7 @@ function mount(app, upload) {
     res.json({ ok: true });
   });
   app.get('/api/rounds/:id/board', auth(), (req, res) => {
-    const round = db.prepare(`SELECT r.*, p.name AS project_name, p.client FROM rounds r JOIN projects p ON p.id = r.project_id
+    const round = db.prepare(`SELECT r.*, p.name AS project_name, p.client, p.result_style FROM rounds r JOIN projects p ON p.id = r.project_id
       WHERE r.id = ?`).get(int(req.params.id));
     if (!round) fail(404, '회차를 찾을 수 없습니다.');
     res.json(roundBoard(round));

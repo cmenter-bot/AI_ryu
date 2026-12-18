@@ -122,7 +122,7 @@ app.get('/api/sites', auth(), (req, res) => {
   const where = all ? [] : ['s.active = 1'];
   const args = [];
   if (int(req.query.project_id)) { where.push('s.project_id = ?'); args.push(int(req.query.project_id)); }
-  res.json(db.prepare(`SELECT s.*, p.name AS project_name FROM sites s LEFT JOIN projects p ON p.id = s.project_id
+  res.json(db.prepare(`SELECT s.*, p.name AS project_name, COALESCE(p.result_style, 'ox') AS result_style FROM sites s LEFT JOIN projects p ON p.id = s.project_id
     ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY p.name IS NULL, p.name, s.sort, s.name`).all(...args));
 });
 
@@ -271,6 +271,14 @@ app.get('/api/inspections', auth(), (req, res) => {
 // 장비를 고르면 지점은 장비에서 정해지고, 양식을 안 고르면 장비에 지정된 양식을 쓴다.
 app.post('/api/inspections', auth(), (req, res) => {
   const b = req.body || {};
+  const clientKey = str(b.client_key, 64) || null;
+  if (clientKey) {
+    const dup = db.prepare('SELECT id, inspector_id FROM inspections WHERE client_key = ?').get(clientKey);
+    if (dup) {
+      if (dup.inspector_id !== req.user.id) fail(409, '이미 사용된 요청입니다.');
+      return res.status(200).json({ id: dup.id, duplicate: true });
+    }
+  }
   let equipment = null;
   if (b.equipment_id) {
     equipment = db.prepare('SELECT * FROM equipment WHERE id = ? AND active = 1').get(int(b.equipment_id));
@@ -290,9 +298,9 @@ app.post('/api/inspections', auth(), (req, res) => {
   }
   const date = isDate(b.inspect_date) ? b.inspect_date : today();
   const id = tx(db, () => {
-    const r = db.prepare(`INSERT INTO inspections (site_id, equipment_id, round_id, template_id, template_name, layout, inspector_id, inspect_date, memo)
-      VALUES (?,?,?,?,?,?,?,?,?)`)
-      .run(site.id, equipment?.id ?? null, roundId, tpl.id, tpl.name, tpl.layout, req.user.id, date, str(b.memo, 2000));
+    const r = db.prepare(`INSERT INTO inspections (site_id, equipment_id, round_id, template_id, template_name, layout, inspector_id, inspect_date, memo, client_key)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`)
+      .run(site.id, equipment?.id ?? null, roundId, tpl.id, tpl.name, tpl.layout, req.user.id, date, str(b.memo, 2000), clientKey);
     const ins = db.prepare(`INSERT INTO inspection_items (inspection_id, sort, group_name, name, result_type, unit, min, max)
       VALUES (?,?,?,?,?,?,?,?)`);
     tpl.items.forEach((it, i) => ins.run(r.lastInsertRowid, i + 1, it.group_name, it.name, it.result_type, it.unit, it.min, it.max));
@@ -414,15 +422,23 @@ function saveImage(buffer) {
   return { name, ...info };
 }
 
+// 같은 사진을 다시 보낸 경우 (응답을 못 받고 재전송) 이미 저장된 것을 돌려준다
+function existingPhoto(req) {
+  const key = str(req.body?.client_key, 64);
+  return key ? db.prepare('SELECT id FROM photos WHERE client_key = ?').get(key) : null;
+}
+
 app.post('/api/items/:id/photos', auth(), upload.single('photo'), (req, res) => {
   const { item, insp } = itemWithInspection(int(req.params.id));
   assertCanEdit(req.user, insp);
   if (!req.file) fail(400, '사진 파일이 없습니다.');
+  const dup = existingPhoto(req);
+  if (dup) return res.status(200).json({ id: dup.id, duplicate: true });
   const img = saveImage(req.file.buffer);
   const sort = db.prepare('SELECT COALESCE(MAX(sort),0)+1 AS s FROM photos WHERE item_id = ?').get(item.id).s;
-  const r = db.prepare(`INSERT INTO photos (item_id, file, width, height, caption, sort, taken_at, lat, lng, created_by)
-    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(item.id, img.name, img.width, img.height, str(req.body?.caption, 300), sort,
-    str(req.body?.taken_at, 30) || null, num(req.body?.lat), num(req.body?.lng), req.user.id);
+  const r = db.prepare(`INSERT INTO photos (item_id, file, width, height, caption, sort, taken_at, lat, lng, created_by, client_key)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(item.id, img.name, img.width, img.height, str(req.body?.caption, 300), sort,
+    str(req.body?.taken_at, 30) || null, num(req.body?.lat), num(req.body?.lng), req.user.id, str(req.body?.client_key, 64) || null);
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
 
@@ -459,12 +475,20 @@ app.post('/api/slots/:id/photos', auth(), upload.single('photo'), (req, res) => 
   const { slot, insp } = slotWithInspection(int(req.params.id));
   assertCanEdit(req.user, insp);
   if (!req.file) fail(400, '사진 파일이 없습니다.');
+  const dup = existingPhoto(req);
+  if (dup) return res.status(200).json({ id: dup.id, duplicate: true });
   const img = saveImage(req.file.buffer);
-  const sort = db.prepare('SELECT COALESCE(MAX(sort),0)+1 AS s FROM photos WHERE slot_id = ?').get(slot.id).s;
-  const r = db.prepare(`INSERT INTO photos (slot_id, file, width, height, caption, sort, taken_at, lat, lng, created_by)
-    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(slot.id, img.name, img.width, img.height, str(req.body?.caption, 300), sort,
-    str(req.body?.taken_at, 30) || null, num(req.body?.lat), num(req.body?.lng), req.user.id);
-  res.status(201).json({ id: Number(r.lastInsertRowid) });
+  // replace=1: 칸의 예전 사진을 새 사진으로 바꾼다 (칸에는 한 장)
+  const old = req.body?.replace === '1' ? db.prepare('SELECT id, file, original_file FROM photos WHERE slot_id = ?').all(slot.id) : [];
+  const id = tx(db, () => {
+    if (old.length) db.prepare('DELETE FROM photos WHERE slot_id = ?').run(slot.id);
+    const sort = db.prepare('SELECT COALESCE(MAX(sort),0)+1 AS s FROM photos WHERE slot_id = ?').get(slot.id).s;
+    return Number(db.prepare(`INSERT INTO photos (slot_id, file, width, height, caption, sort, taken_at, lat, lng, created_by, client_key)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(slot.id, img.name, img.width, img.height, str(req.body?.caption, 300), sort,
+      str(req.body?.taken_at, 30) || null, num(req.body?.lat), num(req.body?.lng), req.user.id, str(req.body?.client_key, 64) || null).lastInsertRowid);
+  });
+  old.forEach((f) => { removeFile(f.file); removeFile(f.original_file); });
+  res.status(201).json({ id });
 });
 
 app.get('/api/photos/:id/file', auth(), (req, res) => {
