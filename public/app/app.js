@@ -47,6 +47,8 @@ function topBar(title, sub, left) {
   window.addEventListener('hashchange', off, { once: true });
   return h('header.top', left, h('h1', title, sub ? h('span.sub', sub) : null), net);
 }
+const stBadge = (i) => (i.confirmed_at ? h('span.badge.confirmed', '확인완료')
+  : h('span.badge.' + i.status, i.status === 'draft' ? '작성중' : '제출완료'));
 const backBtn = (hash) => h('button', { onclick: () => go(hash) }, '‹');
 
 // ───── 로그인 ─────
@@ -123,7 +125,7 @@ function inspCard(r) {
   const pct = r.item_count ? Math.round(((r.done_count || 0) / r.item_count) * 100) : 0;
   return h('button.card.insp-card', { onclick: () => go(`#/i/${r.id}`) },
     h('div.row1', h('span.site', [r.site_name, r.equipment_name].filter(Boolean).join(' · ')),
-      r.local ? h('span.badge.draft', '휴대폰에 저장됨') : h('span.badge.' + r.status, r.status === 'draft' ? '작성중' : '제출완료')),
+      r.local ? h('span.badge.draft', '휴대폰에 저장됨') : stBadge(r)),
     h('div.meta', `${r.inspect_date} · ${r.template_name}`),
     r.local ? null : h('div.meta', `사진 ${r.photo_count}장`, r.bad_count ? h('span.badge.bad', { style: { marginLeft: '6px' } }, `불량 ${r.bad_count}`) : null),
     r.local ? null : h('div.progress', h('i', { style: { width: pct + '%' } })));
@@ -149,7 +151,7 @@ async function roundView(id) {
     if (locals.some((d) => d.equipment_id === e.id)) return h('span.badge.draft', '휴대폰에 저장됨');
     const mine = e.inspections.find((i) => i.inspector_id === state.me.id) || e.inspections[0];
     if (!mine) return h('span.badge', '미착수');
-    return h('span.badge.' + mine.status, mine.status === 'draft' ? '작성중' : '제출');
+    return stBadge(mine);
   };
   const openEquipment = async (site, eq) => {
     const local = locals.find((d) => d.equipment_id === eq.id);
@@ -279,7 +281,7 @@ async function loadInspection(key) {
       for (const x of [...insp.items, ...insp.slots]) x.photos = x.photos.filter((p) => p.id !== op.photoId);
     } else if (op.type === 'deleteInsp') insp.deleted = true;
   }
-  if (insp.status === 'submitted' && !['office', 'admin'].includes(state.me.role)) insp.can_edit = false;
+  if ((insp.status === 'submitted' && !['office', 'admin'].includes(state.me.role)) || insp.confirmed_at) insp.can_edit = false;
   insp.cachedInfo = cached;
   return insp;
 }
@@ -303,7 +305,7 @@ async function detailView(key) {
   const info = h('div.card.info-card',
     h('div.grid',
       h('div', h('div.k', '점검일'), insp.inspect_date),
-      h('div', h('div.k', '상태'), insp.tmp ? h('span.badge.draft', '휴대폰에 저장됨') : h('span.badge.' + insp.status, insp.status === 'draft' ? '작성중' : '제출완료')),
+      h('div', h('div.k', '상태'), insp.tmp ? h('span.badge.draft', '휴대폰에 저장됨') : stBadge(insp)),
       h('div', { style: { gridColumn: '1 / -1' } }, h('div.k', '양식'), insp.template_name)),
     editable ? h('label.toggle', stampChk, '사진에 촬영일시·지점명 표시') : null);
 
@@ -325,7 +327,7 @@ async function detailView(key) {
   }
 
   const album = insp.slots.length ? albumSection(ctx) : null;
-  const lockedMsg = !editable ? h('div.locked', '제출된 점검입니다. 수정이 필요하면 사무실에 요청하세요.') : null;
+  const lockedMsg = !editable ? h('div.locked', insp.confirmed_at ? '사무실에서 확인완료한 점검입니다.' : '제출된 점검입니다. 수정이 필요하면 사무실에 요청하세요.') : null;
   const memo = h('textarea', { rows: 3, value: insp.memo, readOnly: !editable, placeholder: '점검 전체 특이사항',
     onblur: (e) => { if (e.target.value !== insp.memo) { insp.memo = e.target.value; enqueue({ type: 'insp', body: { memo: insp.memo } }); } } });
 

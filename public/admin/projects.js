@@ -156,23 +156,76 @@ function importEquipmentModal(projectId, done) {
 }
 
 // ───── 회차 현황판 ─────
+// 장비 상태: 미착수 → 작성중 → 제출(확인 전) → 확인완료
+function eqState(list) {
+  if (!list.length) return 'todo';
+  if (list.some((i) => i.status === 'draft')) return 'draft';
+  return list.every((i) => i.confirmed_at) ? 'confirmed' : 'submitted';
+}
+const boardView = { filter: '', tab: 'board' };
+
 async function roundView(c, id) {
-  const { round, summary, sites } = await api(`/api/rounds/${id}/board`);
+  const [{ round, summary, sites }, issues] = await Promise.all([api(`/api/rounds/${id}/board`), api(`/api/rounds/${id}/issues`)]);
   const reload = () => roundView(c, id);
+  const all = sites.flatMap((s) => [...s.inspections, ...s.equipment.flatMap((e) => e.inspections)]);
+  const ids = all.map((i) => i.id);
+  const toConfirm = all.filter((i) => i.status === 'submitted' && !i.confirmed_at);
+  const selected = new Set();
+
+  const confirmIds = async (list) => {
+    if (!list.length) return;
+    if (!confirm(`점검 ${list.length}건을 확인완료로 바꿀까요? 확인완료된 점검은 확인을 취소하기 전까지 고칠 수 없습니다.`)) return;
+    try { const r = await api(`/api/rounds/${id}/confirm`, { method: 'POST', body: { ids: list } }); toast(`${r.confirmed}건을 확인완료로 바꿨습니다.`); reload(); } catch (e) { toast(e.message, 'err'); }
+  };
+  const bar = h('div.bar.hidden');
+  const updateBar = () => {
+    bar.classList.toggle('hidden', selected.size === 0);
+    bar.replaceChildren(h('strong', `${selected.size}건 선택`),
+      h('button.btn.small.good', { onclick: () => confirmIds([...selected]) }, '선택한 점검 확인완료'),
+      h('button.btn.small', { onclick: () => downloadExcel([...selected]) }, '선택한 점검 엑셀'));
+  };
+
   const cell = (list) => {
     if (!list.length) return h('span.muted', '미착수');
-    return list.map((i) => h('a', { href: `#/i/${i.id}`, style: { marginRight: '6px', textDecoration: 'none' } },
-      h('span.badge.' + i.status, i.status === 'draft' ? '작성중' : '제출'), ' ',
-      h('span', { style: { fontSize: '13px' } }, `${i.inspect_date} ${i.inspector_name}`),
-      i.bad_count ? h('span.badge.bad', { style: { marginLeft: '4px' } }, `불량 ${i.bad_count}`) : null));
+    return list.map((i) => h('span', { style: { marginRight: '10px', whiteSpace: 'nowrap' } },
+      i.status === 'submitted' && !i.confirmed_at
+        ? h('input', { type: 'checkbox', style: { marginRight: '4px', verticalAlign: 'middle' }, onchange: (e) => { e.target.checked ? selected.add(i.id) : selected.delete(i.id); updateBar(); } }) : null,
+      h('a', { href: `#/i/${i.id}`, style: { textDecoration: 'none' } },
+        statusBadge(i), ' ',
+        h('span', { style: { fontSize: '13px' } }, `${i.inspect_date} ${i.inspector_name}`),
+        i.bad_count ? h('span.badge.bad', { style: { marginLeft: '4px' } }, `불량 ${i.bad_count}`) : null)));
   };
+  const f = boardView.filter;
+  const show = (list) => !f || (f === 'bad' ? list.some((i) => i.bad_count) : eqState(list) === f);
   const rows = [];
   for (const s of sites) {
+    const eqRows = s.equipment.filter((e) => show(e.inspections))
+      .map((e) => h('tr', h('td', { style: { paddingLeft: '28px' } }, e.name), h('td', e.type), h('td', cell(e.inspections))));
+    const siteOwn = s.inspections.length && show(s.inspections);
+    if (!eqRows.length && !siteOwn) continue;
     rows.push(h('tr', { style: { background: '#f3f6f9' } }, h('td', { colSpan: 3 }, h('strong', s.name), s.code ? h('span.muted', ` (${s.code})`) : null,
-      s.inspections.length ? h('span', { style: { marginLeft: '10px' } }, cell(s.inspections)) : null)));
-    for (const e of s.equipment) rows.push(h('tr', h('td', { style: { paddingLeft: '28px' } }, e.name), h('td', e.type), h('td', cell(e.inspections))));
+      siteOwn ? h('span', { style: { marginLeft: '10px' } }, cell(s.inspections)) : null)));
+    rows.push(...eqRows);
   }
-  const ids = sites.flatMap((s) => [...s.inspections, ...s.equipment.flatMap((e) => e.inspections)]).map((i) => i.id);
+  const chip = (key, label) => h('button.chip' + (boardView.filter === key ? '.on' : ''), { onclick: () => { boardView.filter = key; reload(); } }, label);
+  const chips = h('div.chips', chip('', `전체 ${summary.equipment}`), chip('todo', `미착수 ${summary.todo}`), chip('draft', `작성중 ${summary.draft}`),
+    chip('submitted', `확인 전 ${summary.done - summary.confirmed}`), chip('confirmed', `확인완료 ${summary.confirmed}`), chip('bad', '불량 있음'),
+    toConfirm.length ? h('button.btn.small.good', { style: { marginLeft: 'auto' }, onclick: () => confirmIds(toConfirm.map((i) => i.id)) }, `제출된 ${toConfirm.length}건 모두 확인완료`) : null);
+
+  const tab = (key, label) => h('button.chip' + (boardView.tab === key ? '.on' : ''), { onclick: () => { boardView.tab = key; reload(); } }, label);
+  const tabs = h('div', { style: { display: 'flex', gap: '6px', marginBottom: '10px' } }, tab('board', '장비별 현황'), tab('issues', `불량·범위 밖 항목 ${issues.length}`));
+
+  const fmtVal = (x) => (x.result_type === 'number' ? `${x.value}${x.unit || ''}` + (x.min != null || x.max != null ? ` (정상 ${x.min ?? ''}~${x.max ?? ''}${x.unit || ''})` : '') : x.result);
+  const issuePanel = h('div.panel', issues.length ? h('table',
+    h('thead', h('tr', h('th', '지점 · 장비'), h('th', '항목'), h('th', '결과'), h('th', '조치·비고'), h('th', '점검'))),
+    h('tbody', issues.map((x) => h('tr.click', { onclick: () => { location.hash = `#/i/${x.inspection_id}`; } },
+      h('td', h('strong', x.site_name), x.equipment_name ? h('div.muted', { style: { fontSize: '12px' } }, x.equipment_name) : null),
+      h('td', x.group_name ? h('div.muted', { style: { fontSize: '12px' } }, x.group_name) : null, x.name),
+      h('td', h('span.issue-val', fmtVal(x))),
+      h('td', x.note || h('span.muted', '없음')),
+      h('td', statusBadge(x), h('div.muted', { style: { fontSize: '12px' } }, `${x.inspect_date} ${x.inspector_name}`))))))
+    : h('p.muted', { style: { padding: '20px', textAlign: 'center' } }, '불량이나 정상 범위를 벗어난 항목이 없습니다.'));
+
   const pct = summary.equipment ? Math.round((summary.done / summary.equipment) * 100) : 0;
   c.replaceChildren(
     h('div.page-head', h('a.btn', { href: `#/p/${round.project_id}` }, `‹ ${round.project_name}`), h('h2', round.name),
@@ -183,9 +236,14 @@ async function roundView(c, id) {
       h('div', h('div.info-k', '진행률'), h('strong', { style: { fontSize: '22px' } }, `${pct}%`)),
       h('div', h('div.info-k', '장비'), h('strong', `${summary.equipment}대`)),
       h('div', h('div.info-k', '제출'), h('strong', `${summary.done}`)),
+      h('div', h('div.info-k', '확인완료'), h('strong', `${summary.confirmed}`)),
       h('div', h('div.info-k', '작성중'), h('strong', `${summary.draft}`)),
       h('div', h('div.info-k', '미착수'), h('strong', `${summary.todo}`)),
+      h('div', h('div.info-k', '불량·범위 밖'), h('strong', { style: { color: issues.length ? 'var(--bad)' : '' } }, `${issues.length}`)),
       h('div', h('div.info-k', '상태'), round.status === 'open' ? h('span.badge.draft', '진행 중') : h('span.badge.submitted', '마감'))),
-    h('div.panel', sites.length ? h('table', h('thead', h('tr', h('th', '장비'), h('th', '종류'), h('th', '점검'))), h('tbody', rows))
-      : h('p.muted', { style: { padding: '20px', textAlign: 'center' } }, '이 사업에 지점·장비가 없습니다.')));
+    tabs,
+    boardView.tab === 'issues' ? issuePanel
+      : h('div.panel', chips, bar, sites.length ? (rows.length ? h('table', h('thead', h('tr', h('th', '장비'), h('th', '종류'), h('th', '점검'))), h('tbody', rows))
+        : h('p.muted', { style: { padding: '20px', textAlign: 'center' } }, '조건에 맞는 장비가 없습니다.'))
+        : h('p.muted', { style: { padding: '20px', textAlign: 'center' } }, '이 사업에 지점·장비가 없습니다.')));
 }

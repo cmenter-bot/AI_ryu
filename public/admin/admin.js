@@ -133,6 +133,13 @@ async function downloadExcel(ids) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
+// 상태 표시: 작성중 → 제출 → 확인완료
+function statusBadge(i, long) {
+  if (i.confirmed_at) return h('span.badge.confirmed', long ? `확인완료 · ${i.confirmed_at}` : '확인완료');
+  if (i.status === 'draft') return h('span.badge.draft', '작성중');
+  return h('span.badge.submitted', long && i.submitted_at ? `제출 · ${i.submitted_at}` : '제출');
+}
+
 // ───── 점검 목록 ─────
 const listFilter = { from: '', to: '', site_id: '', inspector_id: '', status: '', q: '' };
 
@@ -159,7 +166,7 @@ async function listView(c) {
     h('input', { type: 'date', value: f.to, onchange: set('to'), title: '종료일' }),
     h('select', { value: f.site_id, onchange: set('site_id') }, h('option', { value: '' }, '전체 현장'), sites.map((s) => h('option', { value: s.id }, s.name))),
     users.length ? h('select', { value: f.inspector_id, onchange: set('inspector_id') }, h('option', { value: '' }, '전체 점검자'), users.map((u) => h('option', { value: u.id }, u.name))) : null,
-    h('select', { value: f.status, onchange: set('status') }, h('option', { value: '' }, '전체 상태'), h('option', { value: 'submitted' }, '제출완료'), h('option', { value: 'draft' }, '작성중')),
+    h('select', { value: f.status, onchange: set('status') }, h('option', { value: '' }, '전체 상태'), h('option', { value: 'draft' }, '작성중'), h('option', { value: 'submitted' }, '제출 (확인 전)'), h('option', { value: 'confirmed' }, '확인완료')),
     h('input', { type: 'search', placeholder: '현장·장비·양식·비고 검색', value: f.q, oninput: debounce(set('q'), 300) }));
 
   c.replaceChildren(
@@ -179,7 +186,7 @@ async function listView(c) {
         h('td', chk), h('td', r.inspect_date), h('td', h('strong', r.site_name), r.equipment_name ? h('div.muted', { style: { fontSize: '12px' } }, r.equipment_name) : null), h('td', r.template_name, r.round_name ? h('div.muted', { style: { fontSize: '12px' } }, r.round_name) : null),
         h('td', r.inspector_name), h('td.num', `${r.photo_count}장`),
         h('td', `${r.done_count}/${r.item_count}`, r.bad_count ? h('span.badge.bad', { style: { marginLeft: '6px' } }, `불량 ${r.bad_count}`) : null),
-        h('td', h('span.badge.' + r.status, r.status === 'draft' ? '작성중' : '제출완료')),
+        h('td', statusBadge(r)),
         h('td', h('button.btn.small', { onclick: (e) => { e.stopPropagation(); downloadExcel([r.id]); } }, '엑셀')));
     }));
   }
@@ -195,35 +202,41 @@ async function detailView(c, id) {
   const reload = () => detailView(c, id);
   const save = async (body) => { try { await api(`/api/inspections/${id}`, { method: 'PUT', body }); toast('저장했습니다.'); } catch (e) { toast(e.message, 'err'); } };
 
+  const locked = !!insp.confirmed_at;
   const total = insp.items.reduce((n, it) => n + it.photos.length, 0) + insp.slots.reduce((n, sl) => n + sl.photos.length, 0);
   const info = h('div.panel',
     h('div.info-k', '현장'),
-    h('select', { value: insp.site_id, onchange: (e) => save({ site_id: e.target.value }) }, sites.map((s) => h('option', { value: s.id }, s.name))),
+    h('select', { value: insp.site_id, disabled: locked, onchange: (e) => save({ site_id: e.target.value }) }, sites.map((s) => h('option', { value: s.id }, s.name))),
     h('div.info-k', '점검일'),
-    h('input', { type: 'date', value: insp.inspect_date, onchange: (e) => save({ inspect_date: e.target.value }) }),
+    h('input', { type: 'date', value: insp.inspect_date, disabled: locked, onchange: (e) => save({ inspect_date: e.target.value }) }),
     insp.equipment_name ? [h('div.info-k', '장비'), h('div.info-v', insp.equipment_name, insp.equipment_location ? h('span.muted', ` · ${insp.equipment_location}`) : null)] : null,
     insp.round_name ? [h('div.info-k', '회차'), h('div.info-v', h('a', { href: `#/r/${insp.round_id}` }, insp.round_name))] : null,
     h('div.info-k', '점검 양식'), h('div.info-v', insp.template_name),
     h('div.info-k', '점검자'), h('div.info-v', insp.inspector_name),
     h('div.info-k', '상태'),
-    h('div', h('span.badge.' + insp.status, insp.status === 'draft' ? '작성중' : `제출완료 · ${insp.submitted_at || ''}`)),
+    h('div', statusBadge(insp, true), insp.confirmed_by_name ? h('div.muted', { style: { fontSize: '12px', marginTop: '4px' } }, `확인자 ${insp.confirmed_by_name}`) : null),
     h('div.info-k', '비고'),
-    h('textarea', { rows: 3, value: insp.memo, onchange: (e) => save({ memo: e.target.value }) }),
+    h('textarea', { rows: 3, value: insp.memo, disabled: locked, onchange: (e) => save({ memo: e.target.value }) }),
     h('div.info-k', `사진 ${total}장`),
     h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '14px' } },
       h('button.btn.primary', { onclick: () => downloadExcel([id]) }, '엑셀 사진대지 저장'),
-      insp.status === 'draft'
-        ? h('button.btn', { onclick: async () => { await save({ status: 'submitted' }); reload(); } }, '제출완료로 변경')
-        : h('button.btn', { onclick: async () => { if (confirm('작성중으로 되돌리면 현장직원이 다시 수정할 수 있습니다.')) { await save({ status: 'draft' }); reload(); } } }, '작성중으로 되돌리기'),
-      h('button.btn', { onclick: async () => {
+      insp.status === 'submitted' && !locked
+        ? h('button.btn.good', { onclick: async () => { await save({ status: 'confirmed' }); reload(); } }, '✓ 확인완료') : null,
+      locked
+        ? h('button.btn', { onclick: async () => { if (confirm('확인을 취소하면 다시 고칠 수 있습니다.')) { await save({ status: 'submitted' }); reload(); } } }, '확인 취소')
+        : insp.status === 'draft'
+          ? h('button.btn', { onclick: async () => { await save({ status: 'submitted' }); reload(); } }, '제출완료로 변경')
+          : h('button.btn', { onclick: async () => { if (confirm('작성중으로 되돌리면 현장직원이 다시 수정할 수 있습니다.')) { await save({ status: 'draft' }); reload(); } } }, '작성중으로 되돌리기'),
+      h('button.btn', { onclick: () => historyModal(id) }, '수정 기록'),
+      locked ? null : h('button.btn', { onclick: async () => {
         const name = prompt('추가할 항목 이름'); if (!name) return;
         try { await api(`/api/inspections/${id}/items`, { method: 'POST', body: { name } }); reload(); } catch (e) { toast(e.message, 'err'); }
       } }, '+ 항목 추가'),
-      h('button.btn', { onclick: async () => {
+      locked ? null : h('button.btn', { onclick: async () => {
         const caption = prompt('추가할 사진첩 칸 이름'); if (!caption) return;
         try { await api(`/api/inspections/${id}/slots`, { method: 'POST', body: { caption } }); reload(); } catch (e) { toast(e.message, 'err'); }
       } }, '+ 사진첩 칸 추가'),
-      h('button.btn.danger', { onclick: async () => {
+      locked ? null : h('button.btn.danger', { onclick: async () => {
         if (!confirm('이 점검과 모든 사진을 삭제할까요? 되돌릴 수 없습니다.')) return;
         try { await api(`/api/inspections/${id}`, { method: 'DELETE' }); location.hash = '#/'; } catch (e) { toast(e.message, 'err'); }
       } }, '점검 삭제')));
@@ -237,12 +250,24 @@ async function detailView(c, id) {
     items.push(itemPanel(insp, it, idx, reload));
   });
   const slots = insp.slots.length ? [
-    h('h3.section-title', `사진첩 (${insp.slots.length}칸)`),
+    h('h3.section-title', `사진첩 (${insp.slots.length}칸)`, locked ? null : h('span.muted', { style: { fontSize: '12px', fontWeight: 400, marginLeft: '8px' } }, '사진을 다른 칸으로 끌어 놓으면 두 칸의 사진이 맞바뀝니다')),
     h('div.slot-grid', insp.slots.map((sl, idx) => slotPanel(insp, sl, idx, reload)))] : [];
   const title = [insp.site_name, insp.equipment_name, insp.inspect_date].filter(Boolean).join(' · ');
   c.replaceChildren(
     h('div.page-head', h('a.btn', { href: '#/' }, '‹ 목록'), h('h2', title)),
-    h('div.detail-grid', info, h('div', insp.items.length ? h('h3.section-title', '점검표') : null, items, slots)));
+    locked ? h('div.locked-note', `확인완료된 점검입니다 (${insp.confirmed_by_name || ''} · ${insp.confirmed_at}). 고치려면 왼쪽의 '확인 취소'를 누르세요.`) : '',
+    h('div.detail-grid', info, h('fieldset.plain', { disabled: locked }, insp.items.length ? h('h3.section-title', '점검표') : null, items, slots)));
+}
+
+// 수정 기록 (누가 언제 무엇을)
+async function historyModal(id) {
+  const rows = await api(`/api/inspections/${id}/history`);
+  const m = modal('수정 기록', rows.length
+    ? h('table', h('thead', h('tr', h('th', '시각'), h('th', '사람'), h('th', '내용'))),
+      h('tbody', rows.map((r) => h('tr', h('td', { style: { whiteSpace: 'nowrap' } }, r.at), h('td', r.user_name || ''), h('td', h('strong', r.action), r.detail ? h('div.muted', { style: { fontSize: '13px' } }, r.detail) : null)))))
+    : h('p.muted', '아직 기록이 없습니다. 제출 뒤의 수정, 사무실의 수정, 상태 변경이 여기에 남습니다.'),
+  [h('button.btn', { onclick: () => m.remove() }, '닫기')]);
+  m.querySelector('.modal').style.maxWidth = '640px';
 }
 
 function itemPanel(insp, it, idx, reload) {
@@ -319,7 +344,7 @@ function photoCard(insp, it, p, reload) {
     },
   }, h('option', { value: '' }, '다른 칸으로 옮기기…'), targets.map((x) => h('option', { value: x.key }, x.label)));
 
-  return h('div.photo',
+  const card = h('div.photo',
     h('div.img', { onclick: () => lightbox(src) },
       h('img', { src, loading: 'lazy', alt: it.name }),
       p.edited ? h('span.tag', '수정됨') : null),
@@ -343,6 +368,14 @@ function photoCard(insp, it, p, reload) {
         try { await api(`/api/photos/${p.id}`, { method: 'DELETE' }); reload(); } catch (e) { toast(e.message, 'err'); }
       } }, '삭제'),
       targets.length ? moveSel : null));
+  // 사진첩 칸의 사진은 다른 칸으로 끌어 옮길 수 있다
+  if (p.slot_id && !insp.confirmed_at) {
+    card.draggable = true;
+    card.classList.add('draggable');
+    card.addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/maru-photo', String(p.id)); e.dataTransfer.effectAllowed = 'move'; card.classList.add('dragging'); });
+    card.addEventListener('dragend', () => card.classList.remove('dragging'));
+  }
+  return card;
 }
 
 // 사진첩 칸: 캡션 + 사진 + 끌어 놓기
@@ -362,7 +395,7 @@ function slotPanel(insp, sl, idx, reload) {
     }
     reload();
   }
-  return h('div.panel.item-panel.slot',
+  const panel = h('div.panel.item-panel.slot',
     h('div.ihead',
       h('span.no', idx + 1),
       h('input.name', { type: 'text', value: sl.caption, onchange: async (e) => {
@@ -373,6 +406,17 @@ function slotPanel(insp, sl, idx, reload) {
         try { await api(`/api/slots/${sl.id}`, { method: 'DELETE' }); reload(); } catch (e) { toast(e.message, 'err'); }
       } }, '삭제')),
     h('div.ibody', h('div.photos', sl.photos.map((p) => photoCard(insp, holder, p, reload))), drop, fileIn));
+  const isPhoto = (e) => [...e.dataTransfer.types].includes('text/maru-photo');
+  panel.addEventListener('dragover', (e) => { if (isPhoto(e)) { e.preventDefault(); panel.classList.add('drop-target'); } });
+  panel.addEventListener('dragleave', (e) => { if (!panel.contains(e.relatedTarget)) panel.classList.remove('drop-target'); });
+  panel.addEventListener('drop', async (e) => {
+    if (!isPhoto(e)) return;
+    e.preventDefault(); e.stopPropagation(); panel.classList.remove('drop-target');
+    const photoId = Number(e.dataTransfer.getData('text/maru-photo'));
+    if (sl.photos.some((p) => p.id === photoId)) return;
+    try { await api(`/api/photos/${photoId}`, { method: 'PUT', body: { slot_id: sl.id, swap: true } }); toast(`'${sl.caption}' 칸으로 옮겼습니다.`); reload(); } catch (ex) { toast(ex.message, 'err'); }
+  });
+  return panel;
 }
 
 function lightbox(src) {

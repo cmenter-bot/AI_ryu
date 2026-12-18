@@ -205,6 +205,7 @@ function getInspection(id) {
 // 현장직원: 본인 점검 + 작성중일 때만 수정 가능 / 내부직원: 항상 가능
 function assertCanEdit(user, insp) {
   if (!insp) fail(404, '점검을 찾을 수 없습니다.');
+  if (insp.confirmed_at) fail(403, '확인완료된 점검입니다. 고치려면 먼저 확인을 취소하세요.');
   if (isOffice(user)) return;
   if (insp.inspector_id !== user.id) fail(403, '본인이 작성한 점검만 수정할 수 있습니다.');
   if (insp.status !== 'draft') fail(403, '제출된 점검은 수정할 수 없습니다. 사무실에 요청하세요.');
@@ -213,6 +214,13 @@ function assertCanView(user, insp) {
   if (!insp) fail(404, '점검을 찾을 수 없습니다.');
   if (!isOffice(user) && insp.inspector_id !== user.id) fail(403, '권한이 없습니다.');
 }
+// 수정 기록: 제출 뒤의 수정, 사무실 직원의 수정, 상태 변경을 남긴다 (현장직원이 작성 중에 고치는 것은 남기지 않음)
+function audit(req, insp, action, detail = '', always = false) {
+  if (!always && insp.status === 'draft' && !isOffice(req.user)) return;
+  db.prepare('INSERT INTO audit_log (user_id, inspection_id, action, detail) VALUES (?,?,?,?)')
+    .run(req.user.id, insp.id, action, String(detail).slice(0, 500));
+}
+const shown = (v) => (v === '' || v === null || v === undefined ? '(빈칸)' : String(v));
 function itemWithInspection(itemId) {
   const item = db.prepare('SELECT * FROM inspection_items WHERE id = ?').get(itemId);
   if (!item) fail(404, '항목을 찾을 수 없습니다.');
@@ -247,7 +255,9 @@ app.get('/api/inspections', auth(), (req, res) => {
   if (int(req.query.inspector_id)) { where.push('i.inspector_id = ?'); args.push(int(req.query.inspector_id)); }
   if (isDate(req.query.from)) { where.push('i.inspect_date >= ?'); args.push(req.query.from); }
   if (isDate(req.query.to)) { where.push('i.inspect_date <= ?'); args.push(req.query.to); }
-  if (['draft', 'submitted'].includes(req.query.status)) { where.push('i.status = ?'); args.push(req.query.status); }
+  if (req.query.status === 'draft') where.push("i.status = 'draft'");
+  if (req.query.status === 'submitted') where.push("i.status = 'submitted' AND i.confirmed_at IS NULL");
+  if (req.query.status === 'confirmed') where.push('i.confirmed_at IS NOT NULL');
   if (req.query.q) {
     where.push('(s.name LIKE ? OR i.memo LIKE ? OR i.template_name LIKE ? OR e.name LIKE ?)');
     const q = `%${str(req.query.q, 50)}%`; args.push(q, q, q, q);
@@ -314,10 +324,10 @@ app.post('/api/inspections', auth(), (req, res) => {
 app.get('/api/inspections/:id', auth(), (req, res) => {
   const insp = db.prepare(`SELECT i.*, s.name AS site_name, s.address AS site_address, u.name AS inspector_name,
       e.name AS equipment_name, e.type AS equipment_type, e.location AS equipment_location, r.name AS round_name,
-      COALESCE(p.result_style, 'ox') AS result_style
+      COALESCE(p.result_style, 'ox') AS result_style, cu.name AS confirmed_by_name
     FROM inspections i JOIN sites s ON s.id = i.site_id JOIN users u ON u.id = i.inspector_id
     LEFT JOIN equipment e ON e.id = i.equipment_id LEFT JOIN rounds r ON r.id = i.round_id
-    LEFT JOIN projects p ON p.id = s.project_id WHERE i.id = ?`).get(int(req.params.id));
+    LEFT JOIN projects p ON p.id = s.project_id LEFT JOIN users cu ON cu.id = i.confirmed_by WHERE i.id = ?`).get(int(req.params.id));
   assertCanView(req.user, insp);
   insp.items = db.prepare('SELECT * FROM inspection_items WHERE inspection_id = ? ORDER BY sort, id').all(insp.id);
   const cols = 'id, item_id, slot_id, width, height, caption, sort, taken_at, created_at, edited_at, original_file IS NOT NULL AS edited';
@@ -326,17 +336,34 @@ app.get('/api/inspections/:id', auth(), (req, res) => {
   insp.slots = db.prepare('SELECT * FROM inspection_slots WHERE inspection_id = ? ORDER BY sort, id').all(insp.id);
   const pss = db.prepare(`SELECT ${cols} FROM photos WHERE slot_id = ? ORDER BY sort, id`);
   for (const sl of insp.slots) sl.photos = pss.all(sl.id);
-  insp.can_edit = isOffice(req.user) || (insp.inspector_id === req.user.id && insp.status === 'draft');
+  insp.can_edit = !insp.confirmed_at && (isOffice(req.user) || (insp.inspector_id === req.user.id && insp.status === 'draft'));
   res.json(insp);
 });
 
 app.put('/api/inspections/:id', auth(), (req, res) => {
   const insp = getInspection(int(req.params.id));
   const b = req.body || {};
-  // 현장직원은 '제출' 처리만 상태 변경 가능, 내부직원은 '작성중'으로 되돌릴 수 있음
+  // 상태: 작성중 → 제출(현장) → 확인완료(사무실). 되돌리기는 사무실만.
+  if (insp && b.status === 'confirmed') {
+    if (!isOffice(req.user)) fail(403, '확인은 사무실에서만 할 수 있습니다.');
+    if (insp.status !== 'submitted') fail(400, '제출된 점검만 확인완료로 바꿀 수 있습니다.');
+    if (!insp.confirmed_at) {
+      db.prepare("UPDATE inspections SET confirmed_at = datetime('now','localtime'), confirmed_by = ? WHERE id = ?").run(req.user.id, insp.id);
+      audit(req, insp, '확인완료', '', true);
+    }
+    return res.json({ ok: true });
+  }
+  if (insp && insp.confirmed_at && b.status === 'submitted') {
+    if (!isOffice(req.user)) fail(403, '확인 취소는 사무실에서만 할 수 있습니다.');
+    db.prepare('UPDATE inspections SET confirmed_at = NULL, confirmed_by = NULL WHERE id = ?').run(insp.id);
+    audit(req, insp, '확인 취소', '', true);
+    return res.json({ ok: true });
+  }
   if (b.status === 'draft' && insp && insp.status === 'submitted') {
     if (!isOffice(req.user)) fail(403, '제출 취소는 사무실에서만 할 수 있습니다.');
+    if (insp.confirmed_at) fail(403, '확인완료된 점검입니다. 먼저 확인을 취소하세요.');
     db.prepare("UPDATE inspections SET status = 'draft', submitted_at = NULL WHERE id = ?").run(insp.id);
+    audit(req, insp, '작성중으로 되돌림', '', true);
     return res.json({ ok: true });
   }
   assertCanEdit(req.user, insp);
@@ -349,8 +376,12 @@ app.put('/api/inspections/:id', auth(), (req, res) => {
   const date = b.inspect_date !== undefined ? (isDate(b.inspect_date) ? b.inspect_date : fail(400, '날짜 형식이 올바르지 않습니다.')) : insp.inspect_date;
   const memo = b.memo !== undefined ? str(b.memo, 2000) : insp.memo;
   db.prepare('UPDATE inspections SET site_id = ?, inspect_date = ?, memo = ? WHERE id = ?').run(siteId, date, memo, insp.id);
+  if (date !== insp.inspect_date) audit(req, insp, '점검일 변경', `${insp.inspect_date} → ${date}`);
+  if (siteId !== insp.site_id) audit(req, insp, '지점 변경');
+  if (memo !== insp.memo) audit(req, insp, '특이사항 변경', `${shown(insp.memo)} → ${shown(memo)}`);
   if (b.status === 'submitted' && insp.status === 'draft') {
     db.prepare("UPDATE inspections SET status = 'submitted', submitted_at = datetime('now','localtime') WHERE id = ?").run(insp.id);
+    audit(req, insp, '제출', '', true);
   }
   res.json({ ok: true });
 });
@@ -372,6 +403,7 @@ app.post('/api/inspections/:id/items', auth(), (req, res) => {
   if (!name) fail(400, '항목 이름을 입력하세요.');
   const sort = db.prepare('SELECT COALESCE(MAX(sort),0)+1 AS s FROM inspection_items WHERE inspection_id = ?').get(insp.id).s;
   const r = db.prepare('INSERT INTO inspection_items (inspection_id, sort, name) VALUES (?,?,?)').run(insp.id, sort, name);
+  audit(req, insp, '항목 추가', name);
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
 
@@ -397,6 +429,13 @@ app.put('/api/items/:id', auth(), (req, res) => {
   const note = b.note !== undefined ? str(b.note, 1000) : item.note;
   const value = b.value !== undefined ? checkValue(item, b.value) : item.value;
   db.prepare('UPDATE inspection_items SET name = ?, result = ?, note = ?, value = ? WHERE id = ?').run(name, result, note, value, item.id);
+  if (name !== item.name) audit(req, insp, '항목 이름', `${item.name} → ${name}`);
+  if (result !== item.result) audit(req, insp, '결과 변경', `${item.name}: ${shown(item.result)} → ${shown(result)}`);
+  if (value !== item.value) {
+    const u = (v) => (v === '' ? '(빈칸)' : v + (item.unit || ''));
+    audit(req, insp, '값 변경', `${item.name}: ${u(item.value)} → ${u(value)}`);
+  }
+  if (note !== item.note) audit(req, insp, '비고 변경', `${item.name}: ${shown(item.note)} → ${shown(note)}`);
   res.json({ ok: true });
 });
 
@@ -405,6 +444,7 @@ app.delete('/api/items/:id', auth(), (req, res) => {
   assertCanEdit(req.user, insp);
   const files = db.prepare('SELECT file, original_file FROM photos WHERE item_id = ?').all(item.id);
   db.prepare('DELETE FROM inspection_items WHERE id = ?').run(item.id);
+  audit(req, insp, '항목 삭제', item.name);
   files.forEach((f) => { removeFile(f.file); removeFile(f.original_file); });
   res.json({ ok: true });
 });
@@ -439,6 +479,7 @@ app.post('/api/items/:id/photos', auth(), upload.single('photo'), (req, res) => 
   const r = db.prepare(`INSERT INTO photos (item_id, file, width, height, caption, sort, taken_at, lat, lng, created_by, client_key)
     VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(item.id, img.name, img.width, img.height, str(req.body?.caption, 300), sort,
     str(req.body?.taken_at, 30) || null, num(req.body?.lat), num(req.body?.lng), req.user.id, str(req.body?.client_key, 64) || null);
+  audit(req, insp, '사진 추가', item.name);
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
 
@@ -449,6 +490,7 @@ app.put('/api/slots/:id', auth(), (req, res) => {
   const caption = req.body?.caption !== undefined ? str(req.body.caption, 100) : slot.caption;
   if (!caption) fail(400, '칸 이름을 입력하세요.');
   db.prepare('UPDATE inspection_slots SET caption = ? WHERE id = ?').run(caption, slot.id);
+  if (caption !== slot.caption) audit(req, insp, '사진첩 칸 이름', `${slot.caption} → ${caption}`);
   res.json({ ok: true });
 });
 
@@ -459,6 +501,7 @@ app.post('/api/inspections/:id/slots', auth(), (req, res) => {
   if (!caption) fail(400, '칸 이름을 입력하세요.');
   const sort = db.prepare('SELECT COALESCE(MAX(sort),0)+1 AS s FROM inspection_slots WHERE inspection_id = ?').get(insp.id).s;
   const r = db.prepare('INSERT INTO inspection_slots (inspection_id, sort, caption) VALUES (?,?,?)').run(insp.id, sort, caption);
+  audit(req, insp, '사진첩 칸 추가', caption);
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
 
@@ -467,6 +510,7 @@ app.delete('/api/slots/:id', auth(), (req, res) => {
   assertCanEdit(req.user, insp);
   const files = db.prepare('SELECT file, original_file FROM photos WHERE slot_id = ?').all(slot.id);
   db.prepare('DELETE FROM inspection_slots WHERE id = ?').run(slot.id);
+  audit(req, insp, '사진첩 칸 삭제', slot.caption);
   files.forEach((f) => { removeFile(f.file); removeFile(f.original_file); });
   res.json({ ok: true });
 });
@@ -488,6 +532,7 @@ app.post('/api/slots/:id/photos', auth(), upload.single('photo'), (req, res) => 
       str(req.body?.taken_at, 30) || null, num(req.body?.lat), num(req.body?.lng), req.user.id, str(req.body?.client_key, 64) || null).lastInsertRowid);
   });
   old.forEach((f) => { removeFile(f.file); removeFile(f.original_file); });
+  audit(req, insp, old.length ? '사진 교체' : '사진 추가', slot.caption);
   res.status(201).json({ id });
 });
 
@@ -515,12 +560,22 @@ app.put('/api/photos/:id', auth(), (req, res) => {
     if (!target || target.inspection_id !== insp.id) fail(400, '같은 점검의 사진첩 칸으로만 옮길 수 있습니다.');
     slotId = target.id; itemId = null;
   }
-  db.prepare('UPDATE photos SET caption = ?, item_id = ?, slot_id = ?, sort = ? WHERE id = ?').run(
-    b.caption !== undefined ? str(b.caption, 300) : photo.caption,
-    itemId, slotId,
-    b.sort !== undefined ? int(b.sort) ?? photo.sort : photo.sort,
-    photo.id,
-  );
+  const where = (p) => (p.slot_id ? `칸 '${db.prepare('SELECT caption FROM inspection_slots WHERE id = ?').get(p.slot_id).caption}'`
+    : `항목 '${db.prepare('SELECT name FROM inspection_items WHERE id = ?').get(p.item_id).name}'`);
+  const from = where(photo);
+  tx(db, () => {
+    // swap: 옮겨 갈 칸에 있던 사진은 이 사진이 있던 칸으로 (사진첩 칸끼리 맞바꾸기)
+    if (b.swap && slotId && photo.slot_id && slotId !== photo.slot_id) {
+      db.prepare('UPDATE photos SET slot_id = ? WHERE slot_id = ?').run(photo.slot_id, slotId);
+    }
+    db.prepare('UPDATE photos SET caption = ?, item_id = ?, slot_id = ?, sort = ? WHERE id = ?').run(
+      b.caption !== undefined ? str(b.caption, 300) : photo.caption,
+      itemId, slotId,
+      b.sort !== undefined ? int(b.sort) ?? photo.sort : photo.sort,
+      photo.id,
+    );
+  });
+  if (itemId !== photo.item_id || slotId !== photo.slot_id) audit(req, insp, b.swap ? '사진 맞바꿈' : '사진 옮김', `${from} → ${where({ item_id: itemId, slot_id: slotId })}`);
   res.json({ ok: true });
 });
 
@@ -533,6 +588,7 @@ app.put('/api/photos/:id/image', auth(), upload.single('photo'), (req, res) => {
   if (photo.original_file) removeFile(photo.file);
   db.prepare("UPDATE photos SET file = ?, original_file = ?, width = ?, height = ?, edited_at = datetime('now','localtime') WHERE id = ?")
     .run(img.name, photo.original_file || photo.file, img.width, img.height, photo.id);
+  audit(req, insp, '사진 편집');
   res.json({ ok: true });
 });
 
@@ -544,6 +600,7 @@ app.post('/api/photos/:id/restore', auth(), (req, res) => {
   removeFile(photo.file);
   db.prepare('UPDATE photos SET file = ?, original_file = NULL, width = ?, height = ?, edited_at = NULL WHERE id = ?')
     .run(photo.original_file, info.width, info.height, photo.id);
+  audit(req, insp, '사진 원본 복원');
   res.json({ ok: true });
 });
 
@@ -552,7 +609,44 @@ app.delete('/api/photos/:id', auth(), (req, res) => {
   assertCanEdit(req.user, insp);
   db.prepare('DELETE FROM photos WHERE id = ?').run(photo.id);
   removeFile(photo.file); removeFile(photo.original_file);
+  audit(req, insp, '사진 삭제');
   res.json({ ok: true });
+});
+
+// 수정 기록
+app.get('/api/inspections/:id/history', auth(...OFFICE), (req, res) => {
+  const insp = getInspection(int(req.params.id));
+  if (!insp) fail(404, '점검을 찾을 수 없습니다.');
+  res.json(db.prepare(`SELECT a.id, a.at, a.action, a.detail, u.name AS user_name FROM audit_log a
+    LEFT JOIN users u ON u.id = a.user_id WHERE a.inspection_id = ? ORDER BY a.id DESC`).all(insp.id));
+});
+
+// 회차 일괄 확인완료 (제출된 것만)
+app.post('/api/rounds/:id/confirm', auth(...OFFICE), (req, res) => {
+  const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).map(int).filter(Boolean);
+  if (!ids.length) fail(400, '확인할 점검을 고르세요.');
+  let n = 0;
+  tx(db, () => {
+    for (const id of ids) {
+      const insp = getInspection(id);
+      if (!insp || insp.round_id !== int(req.params.id) || insp.status !== 'submitted' || insp.confirmed_at) continue;
+      db.prepare("UPDATE inspections SET confirmed_at = datetime('now','localtime'), confirmed_by = ? WHERE id = ?").run(req.user.id, id);
+      audit(req, insp, '확인완료', '일괄', true);
+      n++;
+    }
+  });
+  res.json({ confirmed: n });
+});
+
+// 회차의 불량·범위 밖 항목 모아 보기
+app.get('/api/rounds/:id/issues', auth(...OFFICE), (req, res) => {
+  res.json(db.prepare(`SELECT it.id AS item_id, it.group_name, it.name, it.result, it.result_type, it.value, it.unit, it.min, it.max, it.note,
+      i.id AS inspection_id, i.status, i.confirmed_at, i.inspect_date, s.name AS site_name, e.name AS equipment_name, u.name AS inspector_name
+    FROM inspection_items it JOIN inspections i ON i.id = it.inspection_id JOIN sites s ON s.id = i.site_id
+    JOIN users u ON u.id = i.inspector_id LEFT JOIN equipment e ON e.id = i.equipment_id
+    WHERE i.round_id = ? AND (it.result = '불량' OR (it.result_type = 'number' AND it.value <> '' AND (
+      (it.min IS NOT NULL AND CAST(it.value AS REAL) < it.min) OR (it.max IS NOT NULL AND CAST(it.value AS REAL) > it.max))))
+    ORDER BY s.sort, s.name, e.sort, it.sort`).all(int(req.params.id)));
 });
 
 // ───────── 사업·회차·지점 장비 (catalog.js) ─────────

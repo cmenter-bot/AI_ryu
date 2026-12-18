@@ -229,6 +229,26 @@ COMMIT;`);
 }
 migrate3();
 
+// v4: 사무실 확인완료(확인자·시각)와 수정 기록
+function migrate4() {
+  if (db.prepare('PRAGMA user_version').get().user_version >= 4) return;
+  db.exec(`BEGIN;
+ALTER TABLE inspections ADD COLUMN confirmed_at TEXT;
+ALTER TABLE inspections ADD COLUMN confirmed_by INTEGER REFERENCES users(id);
+CREATE TABLE audit_log (
+  id INTEGER PRIMARY KEY,
+  at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  user_id INTEGER REFERENCES users(id),
+  inspection_id INTEGER NOT NULL REFERENCES inspections(id) ON DELETE CASCADE,
+  action TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX idx_audit_insp ON audit_log(inspection_id, id);
+PRAGMA user_version = 4;
+COMMIT;`);
+}
+migrate4();
+
 // 최초 실행 시 기본 데이터
 function seed() {
   const count = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;

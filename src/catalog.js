@@ -160,7 +160,7 @@ function roundBoard(round) {
   const sites = db.prepare('SELECT id, name, code, address FROM sites WHERE project_id = ? AND active = 1 ORDER BY sort, name').all(round.project_id);
   const eqs = db.prepare(`SELECT e.id, e.name, e.type, e.location, e.template_id, t.name AS template_name
     FROM equipment e LEFT JOIN templates t ON t.id = e.template_id WHERE e.site_id = ? AND e.active = 1 ORDER BY e.sort, e.id`);
-  const insps = db.prepare(`SELECT i.id, i.site_id, i.equipment_id, i.status, i.inspect_date, i.inspector_id, u.name AS inspector_name,
+  const insps = db.prepare(`SELECT i.id, i.site_id, i.equipment_id, i.status, i.confirmed_at, i.inspect_date, i.inspector_id, u.name AS inspector_name,
       (SELECT COUNT(*) FROM inspection_items it WHERE it.inspection_id = i.id AND it.result = '불량') AS bad_count
     FROM inspections i JOIN users u ON u.id = i.inspector_id WHERE i.round_id = ? ORDER BY i.id`).all(round.id);
   const byEq = new Map();
@@ -169,14 +169,17 @@ function roundBoard(round) {
     if (i.equipment_id) byEq.set(i.equipment_id, [...(byEq.get(i.equipment_id) || []), i]);
     else bySite.set(i.site_id, [...(bySite.get(i.site_id) || []), i]);
   }
-  const summary = { equipment: 0, done: 0, draft: 0, todo: 0 };
+  const summary = { equipment: 0, done: 0, draft: 0, todo: 0, confirmed: 0 };
   for (const s of sites) {
     s.inspections = bySite.get(s.id) || [];
     s.equipment = eqs.all(s.id).map((e) => {
       e.inspections = byEq.get(e.id) || [];
       summary.equipment++;
       if (!e.inspections.length) summary.todo++;
-      else if (e.inspections.every((i) => i.status === 'submitted')) summary.done++;
+      else if (e.inspections.every((i) => i.status === 'submitted')) {
+        summary.done++;
+        if (e.inspections.every((i) => i.confirmed_at)) summary.confirmed++;
+      }
       else summary.draft++;
       return e;
     });

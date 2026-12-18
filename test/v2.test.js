@@ -174,10 +174,35 @@ test('v2 사업·양식·장비·회차·점검 흐름', async () => {
   let board = (await admin('GET', `/api/rounds/${round.data.id}/board`)).data;
   assert.equal((await field('GET', `/api/rounds/${round.data.id}/board`)).status, 200);  // 현장 앱도 현황을 봄
   assert.equal(board.sites[0].equipment[0].template_name, '우량계 점검표');
-  assert.deepEqual(board.summary, { equipment: 3, done: 0, draft: 1, todo: 2 });
+  assert.deepEqual(board.summary, { equipment: 3, done: 0, draft: 1, todo: 2, confirmed: 0 });
   await field('PUT', `/api/inspections/${id}`, { status: 'submitted' });
   board = (await admin('GET', `/api/rounds/${round.data.id}/board`)).data;
   assert.equal(board.summary.done, 1);
+
+  // 4단계: 사무실 검토 — 수정 기록, 사진 맞바꾸기, 불량 모아 보기, 확인완료 잠금
+  assert.equal((await field('PUT', `/api/items/${ok.id}`, { result: '불량' })).status, 403);  // 제출 후 현장 수정 불가
+  assert.equal((await admin('PUT', `/api/items/${batt.id}`, { value: '10.5' })).status, 200);
+  assert.equal((await admin('PUT', `/api/photos/${up.data.id}`, { slot_id: insp.slots[2].id, swap: true })).status, 200);
+  after = (await admin('GET', `/api/inspections/${id}`)).data;
+  assert.equal(after.slots[2].photos[0].id, up.data.id);
+  assert.equal(after.slots[1].photos[0].id, up2.data.id);
+  const issues = (await admin('GET', `/api/rounds/${round.data.id}/issues`)).data;
+  assert.deepEqual(issues.map((x) => x.name), ['배터리']);
+  assert.equal((await field('GET', `/api/rounds/${round.data.id}/issues`)).status, 403);
+  assert.equal((await field('PUT', `/api/inspections/${id}`, { status: 'confirmed' })).status, 403);
+  assert.equal((await admin('POST', `/api/rounds/${round.data.id}/confirm`, { ids: [id] })).data.confirmed, 1);
+  board = (await admin('GET', `/api/rounds/${round.data.id}/board`)).data;
+  assert.equal(board.summary.confirmed, 1);
+  const conf = (await admin('GET', `/api/inspections/${id}`)).data;
+  assert.ok(conf.confirmed_at);
+  assert.equal(conf.confirmed_by_name, '관리자');
+  assert.equal(conf.can_edit, false);
+  assert.equal((await admin('PUT', `/api/items/${batt.id}`, { value: '12' })).status, 403);  // 확인완료 후 잠금
+  assert.equal((await admin('GET', `/api/inspections?status=confirmed&round_id=${round.data.id}`)).data.length, 1);
+  assert.equal((await admin('PUT', `/api/inspections/${id}`, { status: 'submitted' })).status, 200);  // 확인 취소
+  const hist = (await admin('GET', `/api/inspections/${id}/history`)).data;
+  assert.deepEqual(hist.map((x) => x.action), ['확인 취소', '확인완료', '사진 맞바꿈', '값 변경', '제출']);
+  assert.equal(hist[3].detail, '배터리: 12.1V → 10.5V');
 
   // 목록 필터, 엑셀
   const list = (await admin('GET', `/api/inspections?round_id=${round.data.id}`)).data;
@@ -190,7 +215,7 @@ test('v2 사업·양식·장비·회차·점검 흐름', async () => {
   assert.equal(wb.worksheets[1].getImages().length, 2);
   const values = [];
   wb.worksheets[0].eachRow((r) => r.eachCell((c) => values.push(String(c.value))));
-  assert.ok(values.includes('12.1V'));
+  assert.ok(values.includes('10.5V'));
 
   // 회차 마감 후에는 새 점검 불가
   await admin('PUT', `/api/rounds/${round.data.id}`, { status: 'closed' });
@@ -230,7 +255,7 @@ test('v1 데이터베이스를 v2로 옮겨도 기존 점검·사진이 남는�
   const out = spawnSync(process.execPath, ['--no-warnings=ExperimentalWarning', '-e', script], { encoding: 'utf8' });
   assert.equal(out.status, 0, out.stderr);
   const r = JSON.parse(out.stdout.trim().split('\n').pop());
-  assert.equal(r.version, 3);
+  assert.equal(r.version, 4);
   assert.deepEqual({ ...r.photo }, { item_id: 1, slot_id: null, caption: '설명' });
   assert.deepEqual({ ...r.item }, { result: '양호', result_type: 'ok_bad' });
   assert.equal(r.fk, 0);
