@@ -85,6 +85,137 @@ CREATE INDEX IF NOT EXISTS idx_items_insp ON inspection_items(inspection_id);
 CREATE INDEX IF NOT EXISTS idx_photos_item ON photos(item_id);
 `);
 
+// ───────── v2: 사업·회차·장비, 점검표 항목 형식, 사진첩 칸 ─────────
+// PRAGMA user_version 으로 한 번만 실행. 기존 v1 데이터는 그대로 두고 칸만 늘린다.
+const RESULT_TYPES = ['ok_bad', 'yes_no', 'number', 'date', 'text'];
+const LAYOUTS = ['items', 'sheet2', 'album6', 'steps3'];
+
+function migrate() {
+  const version = db.prepare('PRAGMA user_version').get().user_version;
+  if (version >= 2) return;
+  db.exec('PRAGMA foreign_keys = OFF; BEGIN');
+  try {
+    db.exec(`
+CREATE TABLE projects (
+  id INTEGER PRIMARY KEY,
+  client TEXT NOT NULL DEFAULT '',          -- 발주처
+  name TEXT NOT NULL,                       -- 사업(용역)명
+  company TEXT NOT NULL DEFAULT '',         -- 출력물에 찍을 수행업체명
+  result_style TEXT NOT NULL DEFAULT 'ox' CHECK (result_style IN ('ox','normal')),  -- ○/× 또는 정상/이상
+  start_date TEXT NOT NULL DEFAULT '',
+  end_date TEXT NOT NULL DEFAULT '',
+  memo TEXT NOT NULL DEFAULT '',
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+-- 회차: 2026년 1분기 정기점검, 긴급보수 1건 등
+CREATE TABLE rounds (
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'regular' CHECK (kind IN ('regular','emergency')),
+  start_date TEXT NOT NULL DEFAULT '',
+  end_date TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','closed')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX idx_rounds_project ON rounds(project_id);
+
+ALTER TABLE sites ADD COLUMN project_id INTEGER REFERENCES projects(id);
+ALTER TABLE sites ADD COLUMN code TEXT NOT NULL DEFAULT '';
+ALTER TABLE sites ADD COLUMN sort INTEGER NOT NULL DEFAULT 0;
+
+-- 장비: 지점 안의 점검 대상 1대
+CREATE TABLE equipment (
+  id INTEGER PRIMARY KEY,
+  site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  type TEXT NOT NULL DEFAULT '',            -- 장비종류 (양식 고르는 기준)
+  location TEXT NOT NULL DEFAULT '',        -- 설치위치
+  serial TEXT NOT NULL DEFAULT '',
+  installed TEXT NOT NULL DEFAULT '',       -- 설치·교체연도
+  template_id INTEGER REFERENCES templates(id) ON DELETE SET NULL,
+  sort INTEGER NOT NULL DEFAULT 0,
+  active INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX idx_equipment_site ON equipment(site_id);
+
+ALTER TABLE templates ADD COLUMN project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL;
+ALTER TABLE templates ADD COLUMN equipment_type TEXT NOT NULL DEFAULT '';
+ALTER TABLE templates ADD COLUMN layout TEXT NOT NULL DEFAULT 'items';
+ALTER TABLE templates ADD COLUMN description TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE template_items ADD COLUMN group_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE template_items ADD COLUMN result_type TEXT NOT NULL DEFAULT 'ok_bad';
+ALTER TABLE template_items ADD COLUMN unit TEXT NOT NULL DEFAULT '';
+ALTER TABLE template_items ADD COLUMN min REAL;
+ALTER TABLE template_items ADD COLUMN max REAL;
+
+-- 사진첩 칸 (예: 6장형의 칸별 캡션)
+CREATE TABLE template_slots (
+  id INTEGER PRIMARY KEY,
+  template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
+  sort INTEGER NOT NULL,
+  caption TEXT NOT NULL
+);
+
+ALTER TABLE inspections ADD COLUMN round_id INTEGER REFERENCES rounds(id) ON DELETE SET NULL;
+ALTER TABLE inspections ADD COLUMN equipment_id INTEGER REFERENCES equipment(id) ON DELETE SET NULL;
+ALTER TABLE inspections ADD COLUMN template_id INTEGER REFERENCES templates(id) ON DELETE SET NULL;
+ALTER TABLE inspections ADD COLUMN layout TEXT NOT NULL DEFAULT 'items';
+
+ALTER TABLE inspection_items ADD COLUMN group_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE inspection_items ADD COLUMN result_type TEXT NOT NULL DEFAULT 'ok_bad';
+ALTER TABLE inspection_items ADD COLUMN unit TEXT NOT NULL DEFAULT '';
+ALTER TABLE inspection_items ADD COLUMN min REAL;
+ALTER TABLE inspection_items ADD COLUMN max REAL;
+ALTER TABLE inspection_items ADD COLUMN value TEXT NOT NULL DEFAULT '';   -- 숫자·날짜·글자·예/아니오 값
+
+CREATE TABLE inspection_slots (
+  id INTEGER PRIMARY KEY,
+  inspection_id INTEGER NOT NULL REFERENCES inspections(id) ON DELETE CASCADE,
+  sort INTEGER NOT NULL,
+  caption TEXT NOT NULL
+);
+CREATE INDEX idx_slots_insp ON inspection_slots(inspection_id);
+
+-- 사진: 항목 사진 또는 사진첩 칸 사진. item_id NOT NULL 을 풀기 위해 테이블을 다시 만든다.
+CREATE TABLE photos_v2 (
+  id INTEGER PRIMARY KEY,
+  item_id INTEGER REFERENCES inspection_items(id) ON DELETE CASCADE,
+  slot_id INTEGER REFERENCES inspection_slots(id) ON DELETE CASCADE,
+  file TEXT NOT NULL,
+  original_file TEXT,
+  width INTEGER NOT NULL,
+  height INTEGER NOT NULL,
+  caption TEXT NOT NULL DEFAULT '',
+  sort INTEGER NOT NULL DEFAULT 0,
+  taken_at TEXT,
+  lat REAL,
+  lng REAL,
+  created_by INTEGER REFERENCES users(id),
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  edited_at TEXT,
+  CHECK ((item_id IS NULL) <> (slot_id IS NULL))
+);
+INSERT INTO photos_v2 (id, item_id, file, original_file, width, height, caption, sort, created_by, created_at, edited_at)
+  SELECT id, item_id, file, original_file, width, height, caption, sort, created_by, created_at, edited_at FROM photos;
+DROP TABLE photos;
+ALTER TABLE photos_v2 RENAME TO photos;
+CREATE INDEX idx_photos_item ON photos(item_id);
+CREATE INDEX idx_photos_slot ON photos(slot_id);
+PRAGMA user_version = 2;
+`);
+    db.exec('COMMIT');
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
+  }
+}
+migrate();
+
 // 최초 실행 시 기본 데이터
 function seed() {
   const count = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
@@ -104,7 +235,20 @@ function seed() {
   ]);
   tpl('강우량계 점검', ['점검 전 전경', '수수구·여과망 청소', '전도형 버킷', '케이블·커넥터', '점검 후 전경']);
   tpl('일반 장비 유지보수', ['작업 전', '작업 중', '교체 부품', '작업 후']);
+
+  // v2 예시 양식: 점검표 + 사진첩 6장형 (실제 발주처 양식은 관리 웹에서 가져오기로 등록)
+  const { lastInsertRowid: exId } = db.prepare(`INSERT INTO templates (name, equipment_type, layout, description)
+    VALUES (?,?,?,?)`).run('예시) 우량계 점검표 + 사진첩 6장', '우량계', 'album6', '항목 형식과 사진첩 칸 사용 예시');
+  const exItem = db.prepare(`INSERT INTO template_items (template_id, sort, group_name, name, result_type, unit, min, max)
+    VALUES (?,?,?,?,?,?,?,?)`);
+  [
+    ['외부', '외관 상태', 'ok_bad'], ['외부', '수수구 이물질', 'ok_bad'],
+    ['내부', '센서 동작', 'ok_bad'], ['전원', '배터리 전압', 'number', 'V', 11, 14.5],
+    ['통신', '자료 전송 상태', 'ok_bad'], ['기타', '특이사항', 'text'],
+  ].forEach(([g, n, t, u = '', mn = null, mx = null], i) => exItem.run(exId, i + 1, g, n, t, u, mn, mx));
+  const exSlot = db.prepare('INSERT INTO template_slots (template_id, sort, caption) VALUES (?,?,?)');
+  ['장비 전경', '외부 점검', '내부 점검', '청소', '동작 시험', '점검 완료'].forEach((c, i) => exSlot.run(exId, i + 1, c));
 }
 seed();
 
-module.exports = { db, DATA_DIR, UPLOAD_DIR };
+module.exports = { db, DATA_DIR, UPLOAD_DIR, RESULT_TYPES, LAYOUTS };

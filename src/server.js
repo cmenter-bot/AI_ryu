@@ -4,25 +4,23 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
 const multer = require('multer');
-const { db, UPLOAD_DIR } = require('./db');
+const { db, UPLOAD_DIR, RESULT_TYPES, LAYOUTS } = require('./db');
 const { hashPassword, verifyPassword } = require('./password');
 const { imageInfo } = require('./image');
 const { buildWorkbook } = require('./excel');
+const templates = require('./templates');
+const catalog = require('./catalog');
 
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '2mb' }));
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024, files: 1 } });
 const SESSION_DAYS = 30;
 const COOKIE = 'maru_sid';
 
 // ───────── 공통 도우미 ─────────
-class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
-const fail = (status, msg) => { throw new HttpError(status, msg); };
-const int = (v) => { const n = Number.parseInt(v, 10); return Number.isFinite(n) ? n : null; };
-const str = (v, max = 500) => (v == null ? '' : String(v).trim().slice(0, max));
-const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''));
+const { HttpError, fail, int, num, str, isDate, OFFICE, isOffice, auth, tx } = require('./http');
 const today = () => {
   const d = new Date(Date.now() - new Date().getTimezoneOffset() * 60000);
   return d.toISOString().slice(0, 10);
@@ -47,14 +45,6 @@ app.use((req, _res, next) => {
   }
   next();
 });
-
-const auth = (...roles) => (req, _res, next) => {
-  if (!req.user) return next(new HttpError(401, '로그인이 필요합니다.'));
-  if (roles.length && !roles.includes(req.user.role)) return next(new HttpError(403, '권한이 없습니다.'));
-  next();
-};
-const OFFICE = ['office', 'admin'];
-const isOffice = (u) => OFFICE.includes(u.role);
 
 app.post('/api/login', (req, res) => {
   const username = str(req.body?.username, 50);
@@ -129,14 +119,26 @@ app.put('/api/users/:id', auth('admin'), (req, res) => {
 // ───────── 현장 ─────────
 app.get('/api/sites', auth(), (req, res) => {
   const all = req.query.all === '1' && isOffice(req.user);
-  res.json(db.prepare(`SELECT * FROM sites ${all ? '' : 'WHERE active = 1'} ORDER BY name`).all());
+  const where = all ? [] : ['s.active = 1'];
+  const args = [];
+  if (int(req.query.project_id)) { where.push('s.project_id = ?'); args.push(int(req.query.project_id)); }
+  res.json(db.prepare(`SELECT s.*, p.name AS project_name FROM sites s LEFT JOIN projects p ON p.id = s.project_id
+    ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY p.name IS NULL, p.name, s.sort, s.name`).all(...args));
 });
+
+function siteProject(v) {
+  if (!int(v)) return null;
+  const p = db.prepare('SELECT * FROM projects WHERE id = ?').get(int(v));
+  if (!p) fail(400, '사업을 찾을 수 없습니다.');
+  return p;
+}
 
 app.post('/api/sites', auth(...OFFICE), (req, res) => {
   const name = str(req.body?.name, 100);
   if (!name) fail(400, '현장명을 입력하세요.');
-  const r = db.prepare('INSERT INTO sites (name, address, client) VALUES (?,?,?)')
-    .run(name, str(req.body?.address, 200), str(req.body?.client, 100));
+  const project = siteProject(req.body?.project_id);
+  const r = db.prepare('INSERT INTO sites (name, address, client, code, project_id) VALUES (?,?,?,?,?)')
+    .run(name, str(req.body?.address, 200), project ? project.client : str(req.body?.client, 100), str(req.body?.code, 30), project?.id ?? null);
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
 
@@ -146,10 +148,13 @@ app.put('/api/sites/:id', auth(...OFFICE), (req, res) => {
   const b = req.body || {};
   const name = b.name !== undefined ? str(b.name, 100) : site.name;
   if (!name) fail(400, '현장명을 입력하세요.');
-  db.prepare('UPDATE sites SET name = ?, address = ?, client = ?, active = ? WHERE id = ?').run(
+  const project = b.project_id !== undefined ? siteProject(b.project_id) : undefined;
+  db.prepare('UPDATE sites SET name = ?, address = ?, client = ?, code = ?, project_id = ?, active = ? WHERE id = ?').run(
     name,
     b.address !== undefined ? str(b.address, 200) : site.address,
-    b.client !== undefined ? str(b.client, 100) : site.client,
+    project ? project.client : (b.client !== undefined ? str(b.client, 100) : site.client),
+    b.code !== undefined ? str(b.code, 30) : site.code,
+    project !== undefined ? (project?.id ?? null) : site.project_id,
     b.active !== undefined ? (b.active ? 1 : 0) : site.active,
     site.id,
   );
@@ -157,49 +162,39 @@ app.put('/api/sites/:id', auth(...OFFICE), (req, res) => {
 });
 
 // ───────── 점검 양식 ─────────
-function templatesWithItems(where = '') {
-  const tpls = db.prepare(`SELECT * FROM templates ${where} ORDER BY name`).all();
-  const st = db.prepare('SELECT id, sort, name FROM template_items WHERE template_id = ? ORDER BY sort, id');
-  for (const t of tpls) t.items = st.all(t.id);
-  return tpls;
-}
-
 app.get('/api/templates', auth(), (req, res) => {
-  res.json(templatesWithItems(req.query.all === '1' && isOffice(req.user) ? '' : 'WHERE active = 1'));
+  res.json(templates.listTemplates({ all: req.query.all === '1' && isOffice(req.user), projectId: int(req.query.project_id) }));
 });
 
-function saveTemplateItems(templateId, items) {
-  const names = (Array.isArray(items) ? items : []).map((n) => str(n, 100)).filter(Boolean);
-  if (!names.length) fail(400, '사진 항목을 1개 이상 입력하세요.');
-  db.prepare('DELETE FROM template_items WHERE template_id = ?').run(templateId);
-  const ins = db.prepare('INSERT INTO template_items (template_id, sort, name) VALUES (?,?,?)');
-  names.forEach((n, i) => ins.run(templateId, i + 1, n));
-}
+app.get('/api/templates/meta', auth(), (_req, res) => {
+  res.json({ result_types: templates.RESULT_TYPE_NAMES, layouts: templates.LAYOUT_NAMES });
+});
 
 app.post('/api/templates', auth(...OFFICE), (req, res) => {
-  const name = str(req.body?.name, 100);
-  if (!name) fail(400, '양식 이름을 입력하세요.');
-  db.exec('BEGIN');
-  try {
-    const r = db.prepare('INSERT INTO templates (name) VALUES (?)').run(name);
-    saveTemplateItems(r.lastInsertRowid, req.body?.items);
-    db.exec('COMMIT');
-    res.status(201).json({ id: Number(r.lastInsertRowid) });
-  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  const id = tx(db, () => templates.createTemplate(req.body || {}));
+  res.status(201).json({ id });
+});
+
+// 양식 파일 가져오기 (JSON). project_id 를 주면 그 사업 전용 양식이 된다
+app.post('/api/templates/import', auth(...OFFICE), (req, res) => {
+  const projectId = int(req.query.project_id);
+  if (projectId && !db.prepare('SELECT 1 FROM projects WHERE id = ?').get(projectId)) fail(400, '사업을 찾을 수 없습니다.');
+  const ids = tx(db, () => templates.importTemplates(req.body, projectId));
+  res.status(201).json({ ids });
+});
+
+app.get('/api/templates/:id/export', auth(...OFFICE), (req, res) => {
+  const t = templates.getTemplate(int(req.params.id));
+  if (!t) fail(404, '양식을 찾을 수 없습니다.');
+  const fname = `양식_${t.name}.json`.replace(/[\\/:*?"<>|]/g, '_');
+  res.setHeader('Content-Disposition', `attachment; filename="template.json"; filename*=UTF-8''${encodeURIComponent(fname)}`);
+  res.json(templates.exportTemplate(t));
 });
 
 app.put('/api/templates/:id', auth(...OFFICE), (req, res) => {
-  const t = db.prepare('SELECT * FROM templates WHERE id = ?').get(int(req.params.id));
+  const t = templates.getTemplate(int(req.params.id));
   if (!t) fail(404, '양식을 찾을 수 없습니다.');
-  db.exec('BEGIN');
-  try {
-    const name = req.body?.name !== undefined ? str(req.body.name, 100) : t.name;
-    if (!name) fail(400, '양식 이름을 입력하세요.');
-    const active = req.body?.active !== undefined ? (req.body.active ? 1 : 0) : t.active;
-    db.prepare('UPDATE templates SET name = ?, active = ? WHERE id = ?').run(name, active, t.id);
-    if (req.body?.items !== undefined) saveTemplateItems(t.id, req.body.items);
-    db.exec('COMMIT');
-  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  tx(db, () => templates.updateTemplate(t, req.body || {}));
   res.json({ ok: true });
 });
 
@@ -223,11 +218,23 @@ function itemWithInspection(itemId) {
   if (!item) fail(404, '항목을 찾을 수 없습니다.');
   return { item, insp: getInspection(item.inspection_id) };
 }
+function slotWithInspection(slotId) {
+  const slot = db.prepare('SELECT * FROM inspection_slots WHERE id = ?').get(slotId);
+  if (!slot) fail(404, '사진첩 칸을 찾을 수 없습니다.');
+  return { slot, insp: getInspection(slot.inspection_id) };
+}
 function photoWithInspection(photoId) {
   const photo = db.prepare('SELECT * FROM photos WHERE id = ?').get(photoId);
   if (!photo) fail(404, '사진을 찾을 수 없습니다.');
+  if (photo.slot_id) return { photo, ...slotWithInspection(photo.slot_id) };
   const { item, insp } = itemWithInspection(photo.item_id);
   return { photo, item, insp };
+}
+// 점검에 딸린 모든 사진 파일 (삭제할 때 씀)
+function inspectionFiles(inspId) {
+  return db.prepare(`SELECT p.file, p.original_file FROM photos p
+    LEFT JOIN inspection_items it ON it.id = p.item_id LEFT JOIN inspection_slots sl ON sl.id = p.slot_id
+    WHERE it.inspection_id = ? OR sl.inspection_id = ?`).all(inspId, inspId);
 }
 
 app.get('/api/inspections', auth(), (req, res) => {
@@ -235,52 +242,80 @@ app.get('/api/inspections', auth(), (req, res) => {
   const args = [];
   if (!isOffice(req.user)) { where.push('i.inspector_id = ?'); args.push(req.user.id); }
   if (int(req.query.site_id)) { where.push('i.site_id = ?'); args.push(int(req.query.site_id)); }
+  if (int(req.query.round_id)) { where.push('i.round_id = ?'); args.push(int(req.query.round_id)); }
+  if (int(req.query.equipment_id)) { where.push('i.equipment_id = ?'); args.push(int(req.query.equipment_id)); }
   if (int(req.query.inspector_id)) { where.push('i.inspector_id = ?'); args.push(int(req.query.inspector_id)); }
   if (isDate(req.query.from)) { where.push('i.inspect_date >= ?'); args.push(req.query.from); }
   if (isDate(req.query.to)) { where.push('i.inspect_date <= ?'); args.push(req.query.to); }
   if (['draft', 'submitted'].includes(req.query.status)) { where.push('i.status = ?'); args.push(req.query.status); }
   if (req.query.q) {
-    where.push('(s.name LIKE ? OR i.memo LIKE ? OR i.template_name LIKE ?)');
-    const q = `%${str(req.query.q, 50)}%`; args.push(q, q, q);
+    where.push('(s.name LIKE ? OR i.memo LIKE ? OR i.template_name LIKE ? OR e.name LIKE ?)');
+    const q = `%${str(req.query.q, 50)}%`; args.push(q, q, q, q);
   }
   const limit = Math.min(int(req.query.limit) || 200, 1000);
   const rows = db.prepare(`
-    SELECT i.*, s.name AS site_name, u.name AS inspector_name,
+    SELECT i.*, s.name AS site_name, u.name AS inspector_name, e.name AS equipment_name, r.name AS round_name,
       (SELECT COUNT(*) FROM inspection_items it WHERE it.inspection_id = i.id) AS item_count,
       (SELECT COUNT(DISTINCT it.id) FROM inspection_items it JOIN photos p ON p.item_id = it.id WHERE it.inspection_id = i.id) AS done_count,
-      (SELECT COUNT(*) FROM inspection_items it JOIN photos p ON p.item_id = it.id WHERE it.inspection_id = i.id) AS photo_count,
+      (SELECT COUNT(*) FROM inspection_items it JOIN photos p ON p.item_id = it.id WHERE it.inspection_id = i.id)
+        + (SELECT COUNT(*) FROM inspection_slots sl JOIN photos p ON p.slot_id = sl.id WHERE sl.inspection_id = i.id) AS photo_count,
       (SELECT COUNT(*) FROM inspection_items it WHERE it.inspection_id = i.id AND it.result = '불량') AS bad_count
     FROM inspections i JOIN sites s ON s.id = i.site_id JOIN users u ON u.id = i.inspector_id
+    LEFT JOIN equipment e ON e.id = i.equipment_id LEFT JOIN rounds r ON r.id = i.round_id
     ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
     ORDER BY i.inspect_date DESC, i.id DESC LIMIT ${limit}`).all(...args);
   res.json(rows);
 });
 
+// 점검 시작: 지점(현장) 또는 장비를 고르고 양식을 복사한다.
+// 장비를 고르면 지점은 장비에서 정해지고, 양식을 안 고르면 장비에 지정된 양식을 쓴다.
 app.post('/api/inspections', auth(), (req, res) => {
-  const site = db.prepare('SELECT * FROM sites WHERE id = ? AND active = 1').get(int(req.body?.site_id));
+  const b = req.body || {};
+  let equipment = null;
+  if (b.equipment_id) {
+    equipment = db.prepare('SELECT * FROM equipment WHERE id = ? AND active = 1').get(int(b.equipment_id));
+    if (!equipment) fail(400, '장비를 찾을 수 없습니다.');
+  }
+  const site = db.prepare('SELECT * FROM sites WHERE id = ? AND active = 1').get(equipment ? equipment.site_id : int(b.site_id));
   if (!site) fail(400, '현장을 선택하세요.');
-  const tpl = db.prepare('SELECT * FROM templates WHERE id = ?').get(int(req.body?.template_id));
+  const tpl = templates.getTemplate(int(b.template_id) || equipment?.template_id);
   if (!tpl) fail(400, '점검 양식을 선택하세요.');
-  const date = isDate(req.body?.inspect_date) ? req.body.inspect_date : today();
-  db.exec('BEGIN');
-  try {
-    const r = db.prepare('INSERT INTO inspections (site_id, template_name, inspector_id, inspect_date, memo) VALUES (?,?,?,?,?)')
-      .run(site.id, tpl.name, req.user.id, date, str(req.body?.memo, 2000));
-    const items = db.prepare('SELECT name, sort FROM template_items WHERE template_id = ? ORDER BY sort, id').all(tpl.id);
-    const ins = db.prepare('INSERT INTO inspection_items (inspection_id, sort, name) VALUES (?,?,?)');
-    items.forEach((it, i) => ins.run(r.lastInsertRowid, i + 1, it.name));
-    db.exec('COMMIT');
-    res.status(201).json({ id: Number(r.lastInsertRowid) });
-  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  let roundId = null;
+  if (b.round_id) {
+    const round = db.prepare('SELECT * FROM rounds WHERE id = ?').get(int(b.round_id));
+    if (!round) fail(400, '회차를 찾을 수 없습니다.');
+    if (round.status !== 'open') fail(400, '마감된 회차입니다.');
+    if (site.project_id && site.project_id !== round.project_id) fail(400, '다른 사업의 회차입니다.');
+    roundId = round.id;
+  }
+  const date = isDate(b.inspect_date) ? b.inspect_date : today();
+  const id = tx(db, () => {
+    const r = db.prepare(`INSERT INTO inspections (site_id, equipment_id, round_id, template_id, template_name, layout, inspector_id, inspect_date, memo)
+      VALUES (?,?,?,?,?,?,?,?,?)`)
+      .run(site.id, equipment?.id ?? null, roundId, tpl.id, tpl.name, tpl.layout, req.user.id, date, str(b.memo, 2000));
+    const ins = db.prepare(`INSERT INTO inspection_items (inspection_id, sort, group_name, name, result_type, unit, min, max)
+      VALUES (?,?,?,?,?,?,?,?)`);
+    tpl.items.forEach((it, i) => ins.run(r.lastInsertRowid, i + 1, it.group_name, it.name, it.result_type, it.unit, it.min, it.max));
+    const insS = db.prepare('INSERT INTO inspection_slots (inspection_id, sort, caption) VALUES (?,?,?)');
+    tpl.slots.forEach((sl, i) => insS.run(r.lastInsertRowid, i + 1, sl.caption));
+    return Number(r.lastInsertRowid);
+  });
+  res.status(201).json({ id });
 });
 
 app.get('/api/inspections/:id', auth(), (req, res) => {
-  const insp = db.prepare(`SELECT i.*, s.name AS site_name, s.address AS site_address, u.name AS inspector_name
-    FROM inspections i JOIN sites s ON s.id = i.site_id JOIN users u ON u.id = i.inspector_id WHERE i.id = ?`).get(int(req.params.id));
+  const insp = db.prepare(`SELECT i.*, s.name AS site_name, s.address AS site_address, u.name AS inspector_name,
+      e.name AS equipment_name, e.type AS equipment_type, e.location AS equipment_location, r.name AS round_name
+    FROM inspections i JOIN sites s ON s.id = i.site_id JOIN users u ON u.id = i.inspector_id
+    LEFT JOIN equipment e ON e.id = i.equipment_id LEFT JOIN rounds r ON r.id = i.round_id WHERE i.id = ?`).get(int(req.params.id));
   assertCanView(req.user, insp);
   insp.items = db.prepare('SELECT * FROM inspection_items WHERE inspection_id = ? ORDER BY sort, id').all(insp.id);
-  const ps = db.prepare('SELECT id, item_id, width, height, caption, sort, created_at, edited_at, original_file IS NOT NULL AS edited FROM photos WHERE item_id = ? ORDER BY sort, id');
+  const cols = 'id, item_id, slot_id, width, height, caption, sort, taken_at, created_at, edited_at, original_file IS NOT NULL AS edited';
+  const ps = db.prepare(`SELECT ${cols} FROM photos WHERE item_id = ? ORDER BY sort, id`);
   for (const it of insp.items) it.photos = ps.all(it.id);
+  insp.slots = db.prepare('SELECT * FROM inspection_slots WHERE inspection_id = ? ORDER BY sort, id').all(insp.id);
+  const pss = db.prepare(`SELECT ${cols} FROM photos WHERE slot_id = ? ORDER BY sort, id`);
+  for (const sl of insp.slots) sl.photos = pss.all(sl.id);
   insp.can_edit = isOffice(req.user) || (insp.inspector_id === req.user.id && insp.status === 'draft');
   res.json(insp);
 });
@@ -313,8 +348,7 @@ app.put('/api/inspections/:id', auth(), (req, res) => {
 app.delete('/api/inspections/:id', auth(), (req, res) => {
   const insp = getInspection(int(req.params.id));
   assertCanEdit(req.user, insp);
-  const files = db.prepare(`SELECT p.file, p.original_file FROM photos p JOIN inspection_items it ON it.id = p.item_id
-    WHERE it.inspection_id = ?`).all(insp.id);
+  const files = inspectionFiles(insp.id);
   db.prepare('DELETE FROM inspections WHERE id = ?').run(insp.id);
   files.forEach((f) => { removeFile(f.file); removeFile(f.original_file); });
   res.json({ ok: true });
@@ -331,6 +365,18 @@ app.post('/api/inspections/:id/items', auth(), (req, res) => {
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
 
+// 항목 형식에 맞는 값인지 확인 (빈 값은 '아직 안 적음')
+function checkValue(item, raw) {
+  const v = str(raw, 1000);
+  if (v === '') return '';
+  switch (item.result_type) {
+    case 'number': if (!Number.isFinite(Number(v))) fail(400, `'${item.name}'에는 숫자를 입력하세요.`); return String(Number(v));
+    case 'date': if (!isDate(v) && !/^\d{4}-\d{2}$/.test(v)) fail(400, `'${item.name}' 날짜 형식이 올바르지 않습니다.`); return v;
+    case 'yes_no': if (!['예', '아니오'].includes(v)) fail(400, `'${item.name}'은 예/아니오로 입력하세요.`); return v;
+    default: return v;
+  }
+}
+
 app.put('/api/items/:id', auth(), (req, res) => {
   const { item, insp } = itemWithInspection(int(req.params.id));
   assertCanEdit(req.user, insp);
@@ -339,7 +385,8 @@ app.put('/api/items/:id', auth(), (req, res) => {
   if (!['', '양호', '불량', '해당없음'].includes(result)) fail(400, '결과 값이 올바르지 않습니다.');
   const name = b.name !== undefined ? str(b.name, 100) || item.name : item.name;
   const note = b.note !== undefined ? str(b.note, 1000) : item.note;
-  db.prepare('UPDATE inspection_items SET name = ?, result = ?, note = ? WHERE id = ?').run(name, result, note, item.id);
+  const value = b.value !== undefined ? checkValue(item, b.value) : item.value;
+  db.prepare('UPDATE inspection_items SET name = ?, result = ?, note = ?, value = ? WHERE id = ?').run(name, result, note, value, item.id);
   res.json({ ok: true });
 });
 
@@ -371,8 +418,50 @@ app.post('/api/items/:id/photos', auth(), upload.single('photo'), (req, res) => 
   if (!req.file) fail(400, '사진 파일이 없습니다.');
   const img = saveImage(req.file.buffer);
   const sort = db.prepare('SELECT COALESCE(MAX(sort),0)+1 AS s FROM photos WHERE item_id = ?').get(item.id).s;
-  const r = db.prepare('INSERT INTO photos (item_id, file, width, height, caption, sort, created_by) VALUES (?,?,?,?,?,?,?)')
-    .run(item.id, img.name, img.width, img.height, str(req.body?.caption, 300), sort, req.user.id);
+  const r = db.prepare(`INSERT INTO photos (item_id, file, width, height, caption, sort, taken_at, lat, lng, created_by)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(item.id, img.name, img.width, img.height, str(req.body?.caption, 300), sort,
+    str(req.body?.taken_at, 30) || null, num(req.body?.lat), num(req.body?.lng), req.user.id);
+  res.status(201).json({ id: Number(r.lastInsertRowid) });
+});
+
+// 사진첩 칸
+app.put('/api/slots/:id', auth(), (req, res) => {
+  const { slot, insp } = slotWithInspection(int(req.params.id));
+  assertCanEdit(req.user, insp);
+  const caption = req.body?.caption !== undefined ? str(req.body.caption, 100) : slot.caption;
+  if (!caption) fail(400, '칸 이름을 입력하세요.');
+  db.prepare('UPDATE inspection_slots SET caption = ? WHERE id = ?').run(caption, slot.id);
+  res.json({ ok: true });
+});
+
+app.post('/api/inspections/:id/slots', auth(), (req, res) => {
+  const insp = getInspection(int(req.params.id));
+  assertCanEdit(req.user, insp);
+  const caption = str(req.body?.caption, 100);
+  if (!caption) fail(400, '칸 이름을 입력하세요.');
+  const sort = db.prepare('SELECT COALESCE(MAX(sort),0)+1 AS s FROM inspection_slots WHERE inspection_id = ?').get(insp.id).s;
+  const r = db.prepare('INSERT INTO inspection_slots (inspection_id, sort, caption) VALUES (?,?,?)').run(insp.id, sort, caption);
+  res.status(201).json({ id: Number(r.lastInsertRowid) });
+});
+
+app.delete('/api/slots/:id', auth(), (req, res) => {
+  const { slot, insp } = slotWithInspection(int(req.params.id));
+  assertCanEdit(req.user, insp);
+  const files = db.prepare('SELECT file, original_file FROM photos WHERE slot_id = ?').all(slot.id);
+  db.prepare('DELETE FROM inspection_slots WHERE id = ?').run(slot.id);
+  files.forEach((f) => { removeFile(f.file); removeFile(f.original_file); });
+  res.json({ ok: true });
+});
+
+app.post('/api/slots/:id/photos', auth(), upload.single('photo'), (req, res) => {
+  const { slot, insp } = slotWithInspection(int(req.params.id));
+  assertCanEdit(req.user, insp);
+  if (!req.file) fail(400, '사진 파일이 없습니다.');
+  const img = saveImage(req.file.buffer);
+  const sort = db.prepare('SELECT COALESCE(MAX(sort),0)+1 AS s FROM photos WHERE slot_id = ?').get(slot.id).s;
+  const r = db.prepare(`INSERT INTO photos (slot_id, file, width, height, caption, sort, taken_at, lat, lng, created_by)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(slot.id, img.name, img.width, img.height, str(req.body?.caption, 300), sort,
+    str(req.body?.taken_at, 30) || null, num(req.body?.lat), num(req.body?.lng), req.user.id);
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 });
 
@@ -389,15 +478,20 @@ app.put('/api/photos/:id', auth(), (req, res) => {
   assertCanEdit(req.user, insp);
   const b = req.body || {};
   let itemId = photo.item_id;
-  if (b.item_id !== undefined) {
+  let slotId = photo.slot_id;
+  if (b.item_id !== undefined && b.item_id !== null) {
     // 다른 항목으로 이동 (같은 점검 안에서만)
     const target = db.prepare('SELECT * FROM inspection_items WHERE id = ?').get(int(b.item_id));
     if (!target || target.inspection_id !== insp.id) fail(400, '같은 점검의 항목으로만 옮길 수 있습니다.');
-    itemId = target.id;
+    itemId = target.id; slotId = null;
+  } else if (b.slot_id !== undefined && b.slot_id !== null) {
+    const target = db.prepare('SELECT * FROM inspection_slots WHERE id = ?').get(int(b.slot_id));
+    if (!target || target.inspection_id !== insp.id) fail(400, '같은 점검의 사진첩 칸으로만 옮길 수 있습니다.');
+    slotId = target.id; itemId = null;
   }
-  db.prepare('UPDATE photos SET caption = ?, item_id = ?, sort = ? WHERE id = ?').run(
+  db.prepare('UPDATE photos SET caption = ?, item_id = ?, slot_id = ?, sort = ? WHERE id = ?').run(
     b.caption !== undefined ? str(b.caption, 300) : photo.caption,
-    itemId,
+    itemId, slotId,
     b.sort !== undefined ? int(b.sort) ?? photo.sort : photo.sort,
     photo.id,
   );
@@ -434,6 +528,9 @@ app.delete('/api/photos/:id', auth(), (req, res) => {
   removeFile(photo.file); removeFile(photo.original_file);
   res.json({ ok: true });
 });
+
+// ───────── 사업·회차·지점 장비 (catalog.js) ─────────
+catalog.mount(app, upload);
 
 // ───────── 엑셀 사진대지 ─────────
 app.get('/api/export.xlsx', auth(...OFFICE), async (req, res) => {

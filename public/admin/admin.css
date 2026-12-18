@@ -80,3 +80,19 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; }
   .detail-grid { grid-template-columns: 1fr; }
   .content { padding: 16px; }
 }
+
+/* v2: 점검표 그룹, 형식별 값, 사진첩 칸, 양식 편집기 */
+.section-title { margin: 6px 0 10px; color: var(--navy); font-size: 17px; }
+.group-title { margin: 14px 0 8px; font-size: 14px; color: var(--muted); border-left: 3px solid var(--sky); padding-left: 8px; }
+.value-in { display: inline-flex; align-items: center; gap: 4px; }
+.value-in input { width: 130px; }
+.value-in input.warn { background: #fff4d6; border-color: #e0b000; }
+.value-in .unit { color: var(--muted); font-size: 13px; }
+.slot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+.slot-grid .item-panel { margin-bottom: 0; }
+.slot-grid .photos { grid-template-columns: 1fr; }
+.tpl-edit { max-width: 900px !important; }
+.tpl-edit table td, .tpl-edit table th { padding: 4px; }
+.tpl-edit table input, .tpl-edit table select { padding: 6px 8px; font-size: 13px; }
+.tpl-edit .num-in { width: 64px; }
+.tpl-edit .tpl-items input { padding: 6px 8px; font-size: 13px; }

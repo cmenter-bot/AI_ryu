@@ -26,6 +26,9 @@ function loadInspection(id) {
   insp.items = db.prepare('SELECT * FROM inspection_items WHERE inspection_id = ? ORDER BY sort, id').all(id);
   const photoStmt = db.prepare('SELECT * FROM photos WHERE item_id = ? ORDER BY sort, id');
   for (const it of insp.items) it.photos = photoStmt.all(it.id);
+  insp.slots = db.prepare('SELECT * FROM inspection_slots WHERE inspection_id = ? ORDER BY sort, id').all(id);
+  const slotStmt = db.prepare('SELECT * FROM photos WHERE slot_id = ? ORDER BY sort, id');
+  for (const sl of insp.slots) sl.photos = slotStmt.all(sl.id);
   return insp;
 }
 
@@ -90,7 +93,9 @@ function addSummarySheet(wb, insp) {
   });
   r++;
   insp.items.forEach((it, i) => {
-    const vals = [i + 1, it.name, it.result || '-', `${it.photos.length}장`, it.note];
+    const shown = it.result_type === 'ok_bad' || !it.result_type ? it.result : (it.value ? `${it.value}${it.unit || ''}` : '');
+    const name = it.group_name ? `[${it.group_name}] ${it.name}` : it.name;
+    const vals = [i + 1, name, shown || '-', `${it.photos.length}장`, it.note];
     vals.forEach((v, j) => {
       const c = ws.getCell(r, j + 1);
       c.value = v; c.border = box; c.font = { name: FONT, color: it.result === '불량' && j === 2 ? { argb: 'FFC00000' } : undefined };
@@ -122,6 +127,10 @@ function addPhotoSheet(wb, insp) {
   const entries = [];
   for (const it of insp.items) {
     for (const p of it.photos) entries.push({ item: it, photo: p });
+  }
+  // 사진첩 칸 사진: 칸 이름을 제목으로
+  for (const sl of insp.slots || []) {
+    for (const p of sl.photos) entries.push({ item: { name: sl.caption, result: '', note: '' }, photo: p });
   }
   if (entries.length === 0) {
     ws.mergeCells(r, 1, r, 3);
