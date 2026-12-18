@@ -305,9 +305,11 @@ app.post('/api/inspections', auth(), (req, res) => {
 
 app.get('/api/inspections/:id', auth(), (req, res) => {
   const insp = db.prepare(`SELECT i.*, s.name AS site_name, s.address AS site_address, u.name AS inspector_name,
-      e.name AS equipment_name, e.type AS equipment_type, e.location AS equipment_location, r.name AS round_name
+      e.name AS equipment_name, e.type AS equipment_type, e.location AS equipment_location, r.name AS round_name,
+      COALESCE(p.result_style, 'ox') AS result_style
     FROM inspections i JOIN sites s ON s.id = i.site_id JOIN users u ON u.id = i.inspector_id
-    LEFT JOIN equipment e ON e.id = i.equipment_id LEFT JOIN rounds r ON r.id = i.round_id WHERE i.id = ?`).get(int(req.params.id));
+    LEFT JOIN equipment e ON e.id = i.equipment_id LEFT JOIN rounds r ON r.id = i.round_id
+    LEFT JOIN projects p ON p.id = s.project_id WHERE i.id = ?`).get(int(req.params.id));
   assertCanView(req.user, insp);
   insp.items = db.prepare('SELECT * FROM inspection_items WHERE inspection_id = ? ORDER BY sort, id').all(insp.id);
   const cols = 'id, item_id, slot_id, width, height, caption, sort, taken_at, created_at, edited_at, original_file IS NOT NULL AS edited';

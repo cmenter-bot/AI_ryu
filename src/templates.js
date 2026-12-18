@@ -4,7 +4,7 @@ const { db, RESULT_TYPES, LAYOUTS } = require('./db');
 const { fail, int, num, str } = require('./http');
 
 const RESULT_TYPE_NAMES = { ok_bad: '양호/불량', yes_no: '예/아니오', number: '숫자', date: '날짜', text: '글자' };
-const LAYOUT_NAMES = { items: '항목별 사진', sheet2: '점검표 + 사진 2장', album6: '점검표 + 사진첩 6장', steps3: '교체 전·중·완료 3장' };
+const LAYOUT_NAMES = { items: '항목별 사진', sheet2: '점검표 + 사진 2장', album6: '점검표 + 사진첩', steps3: '수시점검·장애처리 (단계 사진)' };
 
 function loadTemplate(t) {
   t.items = db.prepare(`SELECT id, sort, group_name, name, result_type, unit, min, max

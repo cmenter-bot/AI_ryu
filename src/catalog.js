@@ -157,9 +157,10 @@ async function equipmentFormWorkbook() {
 
 // 회차 현황: 지점 > 장비마다 그 회차 점검 상태
 function roundBoard(round) {
-  const sites = db.prepare('SELECT id, name, code FROM sites WHERE project_id = ? AND active = 1 ORDER BY sort, name').all(round.project_id);
-  const eqs = db.prepare('SELECT id, name, type, location, template_id FROM equipment WHERE site_id = ? AND active = 1 ORDER BY sort, id');
-  const insps = db.prepare(`SELECT i.id, i.site_id, i.equipment_id, i.status, i.inspect_date, u.name AS inspector_name,
+  const sites = db.prepare('SELECT id, name, code, address FROM sites WHERE project_id = ? AND active = 1 ORDER BY sort, name').all(round.project_id);
+  const eqs = db.prepare(`SELECT e.id, e.name, e.type, e.location, e.template_id, t.name AS template_name
+    FROM equipment e LEFT JOIN templates t ON t.id = e.template_id WHERE e.site_id = ? AND e.active = 1 ORDER BY e.sort, e.id`);
+  const insps = db.prepare(`SELECT i.id, i.site_id, i.equipment_id, i.status, i.inspect_date, i.inspector_id, u.name AS inspector_name,
       (SELECT COUNT(*) FROM inspection_items it WHERE it.inspection_id = i.id AND it.result = '불량') AS bad_count
     FROM inspections i JOIN users u ON u.id = i.inspector_id WHERE i.round_id = ? ORDER BY i.id`).all(round.id);
   const byEq = new Map();

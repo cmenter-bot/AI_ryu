@@ -125,6 +125,7 @@ test('v2 사업·양식·장비·회차·점검 흐름', async () => {
   const insp = (await field('GET', `/api/inspections/${id}`)).data;
   assert.equal(insp.equipment_name, '강우량계');
   assert.equal(insp.layout, 'album6');
+  assert.equal(insp.result_style, 'ox');
   assert.equal(insp.items.length, 4);
   assert.equal(insp.slots.length, 6);
   const [ok, batt, date, yn] = insp.items;
@@ -157,6 +158,8 @@ test('v2 사업·양식·장비·회차·점검 흐름', async () => {
 
   // 현황판
   let board = (await admin('GET', `/api/rounds/${round.data.id}/board`)).data;
+  assert.equal((await field('GET', `/api/rounds/${round.data.id}/board`)).status, 200);  // 현장 앱도 현황을 봄
+  assert.equal(board.sites[0].equipment[0].template_name, '우량계 점검표');
   assert.deepEqual(board.summary, { equipment: 3, done: 0, draft: 1, todo: 2 });
   await field('PUT', `/api/inspections/${id}`, { status: 'submitted' });
   board = (await admin('GET', `/api/rounds/${round.data.id}/board`)).data;
