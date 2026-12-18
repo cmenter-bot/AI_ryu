@@ -10,6 +10,7 @@ const { imageInfo } = require('./image');
 const { buildWorkbook } = require('./excel');
 const templates = require('./templates');
 const catalog = require('./catalog');
+const forms = require('./forms');
 
 const app = express();
 app.disable('x-powered-by');
@@ -651,6 +652,7 @@ app.get('/api/rounds/:id/issues', auth(...OFFICE), (req, res) => {
 
 // ───────── 사업·회차·지점 장비 (catalog.js) ─────────
 catalog.mount(app, upload);
+forms.mount(app);
 
 // ───────── 엑셀 사진대지 ─────────
 app.get('/api/export.xlsx', auth(...OFFICE), async (req, res) => {
@@ -676,7 +678,7 @@ app.get('/', (_req, res) => res.sendFile(path.join(PUB, 'index.html')));
 
 app.use('/api', (_req, _res, next) => next(new HttpError(404, '없는 주소입니다.')));
 app.use((err, _req, res, _next) => {
-  if (err instanceof multer.MulterError) return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? '사진 용량이 너무 큽니다 (최대 25MB).' : err.message });
+  if (err instanceof multer.MulterError) return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? '파일 용량이 너무 큽니다.' : err.message });
   const status = err.status || err.statusCode || 500;
   if (status >= 500) console.error(err);
   res.status(status).json({ error: status >= 500 ? '서버 오류가 발생했습니다.' : err.message });

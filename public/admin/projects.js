@@ -77,6 +77,7 @@ async function projectView(c, id) {
       h('button.btn', { onclick: async () => { await api(`/api/projects/${id}`, { method: 'PUT', body: { active: !p.active } }); reload(); } }, p.active ? '사업 종료' : '다시 진행')),
     h('p.muted', { style: { marginTop: '-8px' } }, [p.client && `발주처 ${p.client}`, p.company && `수행 ${p.company}`, `결과 표기 ${RESULT_STYLE_NAMES[p.result_style]}`].filter(Boolean).join(' · ')),
     rounds,
+    formsPanel(id),
     h('div.panel',
       h('div.filters', h('strong', { style: { flex: 1 } }, `지점·장비 대장 (지점 ${p.sites.length}곳, 장비 ${eqCount}대)`),
         h('a.btn.small', { href: '/api/equipment-form.xlsx' }, '엑셀 양식 받기'),
@@ -164,6 +165,88 @@ function eqState(list) {
 }
 const boardView = { filter: '', tab: 'board' };
 
+// ───── 회사 원본 엑셀 양식 (사업마다) ─────
+function formsPanel(projectId) {
+  const body = h('div', h('p.muted', { style: { padding: '0 14px 10px' } }, '불러오는 중…'));
+  const panel = h('div.panel', { style: { marginBottom: '18px' } },
+    h('div.filters', h('strong', { style: { flex: 1 } }, '회사 원본 엑셀 양식'),
+      h('button.btn.small.primary', { onclick: () => formUploadModal(projectId, null, load) }, '+ 양식 올리기')),
+    body);
+  async function load() {
+    const forms = await api(`/api/projects/${projectId}/forms`);
+    body.replaceChildren(forms.length ? h('table', h('tbody', forms.map((f) => h('tr',
+      h('td', h('strong', f.name), h('div.muted', { style: { fontSize: '12px' } }, `${f.file_name} · ${(f.size / 1048576).toFixed(1)}MB · ${f.updated_at}`)),
+      h('td', f.has_map ? h('span', { style: { fontSize: '13px' } }, `채우는 시트: ${f.sections.join(', ')}`) : h('span.badge.bad', '양식 지도 없음')),
+      h('td', { style: { textAlign: 'right', whiteSpace: 'nowrap' } },
+        f.has_map ? h('a.btn.small', { href: `/api/forms/${f.id}/map.json` }, '지도 받기') : null, ' ',
+        h('button.btn.small', { onclick: () => formUploadModal(projectId, f, load) }, '바꾸기'), ' ',
+        h('button.btn.small.danger.ghost', { onclick: async () => { if (confirm(`'${f.name}' 양식을 삭제할까요?`)) { await api(`/api/forms/${f.id}`, { method: 'DELETE' }); load(); } } }, '삭제'))))))
+      : h('p.muted', { style: { padding: '0 14px 10px' } }, '회사가 쓰는 점검표·사진첩 엑셀 파일을 올리면, 회차 화면에서 그 파일 그대로 결과와 사진을 채워 받을 수 있습니다. 칸 위치를 적은 양식 지도(JSON)가 함께 필요합니다.'));
+  }
+  load().catch((e) => body.replaceChildren(h('p.error', e.message)));
+  return panel;
+}
+
+function formUploadModal(projectId, form, done) {
+  const err = h('div.error');
+  const fileIn = h('input', { type: 'file', accept: '.xlsx,.xlsm', required: !form });
+  const mapIn = h('input', { type: 'file', accept: '.json,application/json' });
+  const nameIn = h('input', { type: 'text', value: form ? form.name : '', placeholder: '비워 두면 지도 이름 또는 파일 이름' });
+  const save = h('button.btn.primary', { onclick: async () => {
+    err.textContent = '';
+    const fd = new FormData();
+    if (fileIn.files[0]) fd.append('file', fileIn.files[0]);
+    if (mapIn.files[0]) fd.append('map', mapIn.files[0]);
+    fd.append('name', nameIn.value);
+    if (!form && !fileIn.files[0]) { err.textContent = '원본 엑셀 파일을 고르세요.'; return; }
+    save.disabled = true; save.textContent = '올리는 중…';
+    try {
+      await api(form ? `/api/forms/${form.id}` : `/api/projects/${projectId}/forms`, { method: form ? 'PUT' : 'POST', form: fd });
+      m.remove(); toast('양식을 저장했습니다.'); done();
+    } catch (e) { err.textContent = e.message; save.disabled = false; save.textContent = '저장'; }
+  } }, '저장');
+  const m = modal(form ? '양식 바꾸기' : '원본 엑셀 양식 올리기', h('div',
+    h('label.field', h('span', '이름'), nameIn),
+    h('label.field', h('span', form ? '원본 엑셀 파일 (바꿀 때만)' : '원본 엑셀 파일 (.xlsx / .xlsm)'), fileIn),
+    h('label.field', h('span', form ? '양식 지도 JSON (바꿀 때만)' : '양식 지도 JSON'), mapIn),
+    h('p.muted', { style: { fontSize: '13px' } }, '사진이 들어 있는 원본도 그대로 올려도 됩니다. 내려받을 때 지난번 사진은 빼고 이번 사진을 넣습니다.'),
+    err), [h('button.btn', { onclick: () => m.remove() }, '취소'), save]);
+}
+
+// 회차 내용을 원본 양식에 채워 받기: 미리보기 → 내려받기
+async function formExportModal(round) {
+  const forms = (await api(`/api/projects/${round.project_id}/forms`)).filter((f) => f.has_map);
+  if (!forms.length) { toast('이 사업에 양식 지도가 있는 원본 엑셀 양식이 없습니다. 사업 화면에서 먼저 올리세요.', 'err'); return; }
+  const formSel = h('select', forms.map((f) => h('option', { value: f.id }, f.name)));
+  const incSel = h('select', h('option', { value: 'submitted' }, '제출된 점검 (확인완료 포함)'), h('option', { value: 'confirmed' }, '확인완료된 점검만'), h('option', { value: 'all' }, '작성중 포함 모두'));
+  const out = h('div', { style: { maxHeight: '50vh', overflow: 'auto' } });
+  const qs = () => `form_id=${formSel.value}&include=${incSel.value}`;
+  const check = async () => {
+    out.replaceChildren(h('p.muted', '확인하는 중…'));
+    try {
+      const r = await api(`/api/rounds/${round.id}/form-check?${qs()}`);
+      const bySheet = new Map();
+      for (const p of r.placed) bySheet.set(p.sheet, [...(bySheet.get(p.sheet) || []), p]);
+      out.replaceChildren(
+        h('p', h('strong', `점검 ${r.count}건`), r.unplaced.length ? h('span', { style: { color: 'var(--bad)' } }, ` · 넣지 못한 점검 ${r.unplaced.length}건`) : ' · 모두 들어갑니다'),
+        r.unplaced.length ? h('div.locked-note', { style: { background: 'var(--bad-soft)', borderColor: '#f3b8b8', color: 'var(--bad)' } },
+          r.unplaced.map((u) => h('div', `${u.site}${u.equipment ? ' · ' + u.equipment : ''} — ${u.sheet ? `${u.sheet}: ` : ''}${u.reason}`)),
+          h('div', { style: { marginTop: '6px', fontSize: '13px' } }, '원본 파일의 지점명 칸에 이 지점 이름을 적은 쪽을 만들어 다시 올리면 들어갑니다.')) : null,
+        r.warnings.length ? h('div.locked-note', r.warnings.map((w) => h('div', w))) : null,
+        ...[...bySheet.entries()].map(([sheet, list]) => h('div', { style: { marginBottom: '10px' } }, h('strong', sheet),
+          h('div.muted', { style: { fontSize: '13px' } }, list.map((p) => `${p.block}번 ${p.site}${p.photos ? ` (사진 ${p.photos})` : ''}`).join(' · ')))));
+    } catch (e) { out.replaceChildren(h('p.error', e.message)); }
+  };
+  formSel.onchange = check; incSel.onchange = check;
+  const m = modal('원본 양식으로 저장', h('div',
+    h('label.field', h('span', '양식'), formSel),
+    h('label.field', h('span', '넣을 점검'), incSel),
+    out), [h('button.btn', { onclick: () => m.remove() }, '닫기'),
+    h('button.btn.primary', { onclick: () => downloadFile(`/api/rounds/${round.id}/form.xlsx?${qs()}`, `${round.name}.xlsx`, '원본 양식에 채우는 중… 사진이 많으면 조금 걸립니다.') }, '엑셀 내려받기')]);
+  m.querySelector('.modal').style.maxWidth = '640px';
+  check();
+}
+
 async function roundView(c, id) {
   const [{ round, summary, sites }, issues] = await Promise.all([api(`/api/rounds/${id}/board`), api(`/api/rounds/${id}/issues`)]);
   const reload = () => roundView(c, id);
@@ -229,7 +312,8 @@ async function roundView(c, id) {
   const pct = summary.equipment ? Math.round((summary.done / summary.equipment) * 100) : 0;
   c.replaceChildren(
     h('div.page-head', h('a.btn', { href: `#/p/${round.project_id}` }, `‹ ${round.project_name}`), h('h2', round.name),
-      ids.length ? h('button.btn', { onclick: () => downloadExcel(ids) }, '이 회차 엑셀 저장') : null,
+      ids.length ? h('button.btn.primary', { onclick: () => formExportModal(round) }, '원본 양식으로 저장') : null,
+      ids.length ? h('button.btn', { onclick: () => downloadExcel(ids) }, '간단 사진대지') : null,
       h('button.btn', { onclick: async () => { await api(`/api/rounds/${id}`, { method: 'PUT', body: { status: round.status === 'open' ? 'closed' : 'open' } }); reload(); } },
         round.status === 'open' ? '회차 마감' : '다시 열기')),
     h('div.panel', { style: { padding: '14px 16px', marginBottom: '14px', display: 'flex', gap: '24px', flexWrap: 'wrap', alignItems: 'center' } },

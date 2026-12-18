@@ -249,6 +249,26 @@ COMMIT;`);
 }
 migrate4();
 
+// v5: 사업별 회사 원본 엑셀 양식과 양식 지도
+function migrate5() {
+  if (db.prepare('PRAGMA user_version').get().user_version >= 5) return;
+  db.exec(`BEGIN;
+CREATE TABLE forms (
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  file TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  size INTEGER NOT NULL DEFAULT 0,
+  map TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+PRAGMA user_version = 5;
+COMMIT;`);
+}
+migrate5();
+
 // 최초 실행 시 기본 데이터
 function seed() {
   const count = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;

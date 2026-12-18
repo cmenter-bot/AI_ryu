@@ -116,8 +116,11 @@ function changePassword() {
 }
 
 async function downloadExcel(ids) {
-  toast('엑셀 사진대지를 만드는 중…');
-  const res = await fetch(`/api/export.xlsx?ids=${ids.join(',')}`, { credentials: 'same-origin' });
+  return downloadFile(`/api/export.xlsx?ids=${ids.join(',')}`, '사진대지.xlsx', '엑셀 사진대지를 만드는 중…');
+}
+async function downloadFile(url0, fallback, busy) {
+  if (busy) toast(busy);
+  const res = await fetch(url0, { credentials: 'same-origin' });
   if (!res.ok) {
     let msg = '엑셀 저장 실패';
     try { msg = (await res.json()).error || msg; } catch { /* 무시 */ }
@@ -126,7 +129,7 @@ async function downloadExcel(ids) {
   }
   const cd = res.headers.get('Content-Disposition') || '';
   const m = cd.match(/filename\*=UTF-8''([^;]+)/);
-  const name = m ? decodeURIComponent(m[1]) : '사진대지.xlsx';
+  const name = m ? decodeURIComponent(m[1]) : fallback;
   const url = URL.createObjectURL(await res.blob());
   const a = h('a', { href: url, download: name });
   document.body.append(a); a.click(); a.remove();

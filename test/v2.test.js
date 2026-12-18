@@ -255,7 +255,7 @@ test('v1 데이터베이스를 v2로 옮겨도 기존 점검·사진이 남는�
   const out = spawnSync(process.execPath, ['--no-warnings=ExperimentalWarning', '-e', script], { encoding: 'utf8' });
   assert.equal(out.status, 0, out.stderr);
   const r = JSON.parse(out.stdout.trim().split('\n').pop());
-  assert.equal(r.version, 4);
+  assert.equal(r.version, 5);
   assert.deepEqual({ ...r.photo }, { item_id: 1, slot_id: null, caption: '설명' });
   assert.deepEqual({ ...r.item }, { result: '양호', result_type: 'ok_bad' });
   assert.equal(r.fk, 0);
