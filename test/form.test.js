@@ -155,7 +155,9 @@ test('사업 양식 올리기 → 회차 내용으로 원본 양식 채워 받�
   const zip = await JSZip.loadAsync(x.data);
   const drawings = await Promise.all(Object.keys(zip.files).filter((f) => /^xl\/drawings\/drawing\d+\.xml$/.test(f)).map((f) => zip.file(f).async('string')));
   const ellipses = drawings.join('').match(/prst="ellipse"/g) || [];
-  assert.equal(ellipses.length, 4);                       // 두 지점 × 두 항목
+  assert.equal(ellipses.length, 4);
+  // 사진은 병합된 사진 칸 모서리에 꽉 맞춤 (나지점 E4:G4)
+  assert.match(drawings.join(''), /<xdr:from><xdr:col>4<\/xdr:col><xdr:colOff>0<\/xdr:colOff><xdr:row>3<\/xdr:row><xdr:rowOff>0<\/xdr:rowOff><\/xdr:from><xdr:to><xdr:col>7<\/xdr:col><xdr:colOff>0<\/xdr:colOff><xdr:row>4<\/xdr:row><xdr:rowOff>0<\/xdr:rowOff><\/xdr:to><xdr:pic>/);                       // 두 지점 × 두 항목
   assert.ok(!zip.file('xl/calcChain.xml'));
   assert.match(await zip.file('xl/workbook.xml').async('string'), /fullCalcOnLoad="1"/);
   // 원본에 없던 칸은 건드리지 않음: 수식 유지

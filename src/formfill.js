@@ -11,6 +11,7 @@ const REL_IMAGE = 'http://schemas.openxmlformats.org/officeDocument/2006/relatio
 const REL_DRAWING = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing';
 const EMU_PX = 9525;
 const EMU_PT = 12700;
+const DIGIT = 8;   // 기본 글꼴(맑은 고딕 11) 숫자 폭 px — 원본 양식에서 열 너비 13.625 = 109px로 확인
 
 // ───── 칸 주소 ─────
 function colNum(letters) { let n = 0; for (const ch of letters.toUpperCase()) n = n * 26 + ch.charCodeAt(0) - 64; return n; }
@@ -186,7 +187,7 @@ class Sheet {
       const ht = attr(m[0], 'ht');
       rows.set(+attr(m[0], 'r'), attr(m[0], 'hidden') === '1' ? 0 : (ht ? +ht : defH));
     }
-    const px = (w) => Math.trunc(((256 * w + Math.trunc(128 / 7)) / 256) * 7);
+    const px = (w) => Math.trunc(((256 * w + Math.trunc(128 / DIGIT)) / 256) * DIGIT);
     this.geo = {
       colW: (c) => { const d = cols.find((x) => c >= x.min && c <= x.max); return d ? (d.hidden ? 0 : px(d.width) * EMU_PX) : px(defWchars) * EMU_PX; },
       rowH: (r) => (rows.has(r) ? rows.get(r) : defH) * EMU_PT,
@@ -314,16 +315,11 @@ async function fillForm(buffer, map, data = { vars: {}, inspections: [] }) {
     drawings.set(sh.path, d);
     return d;
   };
+  // 사진은 병합된 사진 칸에 꽉 맞춰 넣는다 (원본 문서의 '그림을 병합셀 크기에 맞추기' 매크로와 같은 결과).
+  // 칸 모서리에 바로 붙여 고정하므로 열 너비 계산 오차와 상관없이 엑셀에서 칸과 정확히 겹친다.
   const addPicture = async (sh, g, photo, caption) => {
     const d = await drawingOf(sh, true);
-    const geo = sh.geometry();
-    const box = rangeBox(geo, g);
-    const pad = Math.round(Math.min(box.w, box.h) * 0.03);
-    const aw = box.w - pad * 2; const ah = box.h - pad * 2;
-    const ratio = photo.width && photo.height ? photo.width / photo.height : 4 / 3;
-    let w = aw; let h = w / ratio;
-    if (h > ah) { h = ah; w = h * ratio; }
-    const pic = { x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, w: Math.round(w), h: Math.round(h) };
+    const box = rangeBox(sh.geometry(), g);
     const ext = photo.ext === 'png' ? 'png' : 'jpeg';
     const media = `xl/media/maru${++mediaNo}.${ext === 'png' ? 'png' : 'jpg'}`;
     pkg.zip.file(media, photo.buffer);
@@ -333,8 +329,9 @@ async function fillForm(buffer, map, data = { vars: {}, inspections: [] }) {
     const id = d.nextId();
     const inner = `<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${id}" name="사진 ${id}" descr="${esc(caption || '')}"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>`
       + `<xdr:blipFill><a:blip xmlns:r="${NS_R}" r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>`
-      + `<xdr:spPr><a:xfrm><a:off x="${Math.round(pic.x)}" y="${Math.round(pic.y)}"/><a:ext cx="${pic.w}" cy="${pic.h}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>`;
-    d.append(anchorXml(geo, pic, inner));
+      + `<xdr:spPr><a:xfrm><a:off x="${Math.round(box.x)}" y="${Math.round(box.y)}"/><a:ext cx="${Math.round(box.w)}" cy="${Math.round(box.h)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>`;
+    d.append(`<xdr:twoCellAnchor editAs="oneCell"><xdr:from><xdr:col>${g.c1 - 1}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${g.r1 - 1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>`
+      + `<xdr:to><xdr:col>${g.c2}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${g.r2}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>${inner}<xdr:clientData/></xdr:twoCellAnchor>`);
   };
   // "정상 , 이상" 처럼 미리 적힌 글자 위에 동그라미 (왼쪽 단어 / 오른쪽 단어)
   const addCircle = async (sh, g, which, words) => {

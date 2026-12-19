@@ -304,7 +304,14 @@ async function detailView(key) {
   const stampChk = h('input', { type: 'checkbox', checked: stampOn(), onchange: (e) => localStorage.setItem(STAMP_KEY, e.target.checked ? '1' : '0') });
   const info = h('div.card.info-card',
     h('div.grid',
-      h('div', h('div.k', '점검일'), insp.inspect_date),
+      h('div', h('div.k', '점검일'), editable
+        ? h('input.date-in', { type: 'date', value: insp.inspect_date, onchange: (e) => {
+          const v = e.target.value;
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) { e.target.value = insp.inspect_date; return; }
+          if (v === insp.inspect_date) return;
+          insp.inspect_date = v; enqueue({ type: 'insp', body: { inspect_date: v } }); toast('점검일을 바꿨습니다.');
+        } })
+        : insp.inspect_date),
       h('div', h('div.k', '상태'), insp.tmp ? h('span.badge.draft', '휴대폰에 저장됨') : stBadge(insp)),
       h('div', { style: { gridColumn: '1 / -1' } }, h('div.k', '양식'), insp.template_name)),
     editable ? h('label.toggle', stampChk, '사진에 촬영일시·지점명 표시') : null);

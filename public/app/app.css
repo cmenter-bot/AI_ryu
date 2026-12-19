@@ -134,3 +134,4 @@ body.cam-open { overflow: hidden; }
 .net.off { background: #fff1c2; color: #6b4d00; }
 .net.bad { background: #ffd9d6; color: #8a1c12; }
 .cached { background: #fff8e1; border: 1px solid #f0d78c; color: #6b4d00; border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; font-size: 13px; }
+.date-in { font: inherit; font-weight: 600; font-size: 16px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--text); width: 100%; max-width: 180px; }
