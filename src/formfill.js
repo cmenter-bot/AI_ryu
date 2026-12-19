@@ -5,6 +5,7 @@
 //
 // 어디에 무엇을 넣을지는 "양식 지도"(maru-form/1 JSON)가 정한다. 형식은 docs/form-map.md 참고.
 const JSZip = require('jszip');
+const formcalc = require('./formcalc');
 
 const NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const REL_IMAGE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/image';
@@ -136,6 +137,37 @@ class Sheet {
     if (t === 's') return shared[Number(v[1])] ?? '';
     return unesc(v[1]);
   }
+  // 칸 값 (숫자·글자·참거짓)과 수식
+  cellInfo(ref, shared) {
+    const { cell } = this.cellSpan(ref);
+    if (!cell) return { value: '', formula: null };
+    const open = cell.text.slice(0, cell.text.indexOf('>') + 1);
+    const t = attr(open, 't');
+    const f = /<f\b([^>]*)>([^<]*)<\/f>/.exec(cell.text);
+    const fSelf = /<f\b[^>]*\/>/.test(cell.text);
+    const formula = f && !/t="(?:array|dataTable)"/.test(f[1]) ? unesc(f[2]) : null;
+    let value = '';
+    const v = /<v>([^<]*)<\/v>/.exec(cell.text);
+    if (t === 'inlineStr') value = unesc([...cell.text.matchAll(/<t\b[^>]*>([^<]*)<\/t>/g)].map((x) => x[1]).join(''));
+    else if (v) value = t === 's' ? shared[Number(v[1])] ?? '' : t === 'str' || t === 'e' ? unesc(v[1]) : t === 'b' ? v[1] === '1' : Number(v[1]);
+    return { value, formula, partOfShared: fSelf || (f && /t="shared"/.test(f[1]) && !formula) };
+  }
+  // 수식은 그대로 두고 저장된 결과값만 바꾼다
+  setCached(ref, value) {
+    const { cell } = this.cellSpan(ref);
+    if (!cell) return;
+    const open = cell.text.slice(0, cell.text.indexOf('>') + 1);
+    const f = /<f\b[\s\S]*?(?:\/>|<\/f>)/.exec(cell.text);
+    if (!f) return;
+    const s = attr(open, 's');
+    const tAttr = typeof value === 'number' ? '' : typeof value === 'boolean' ? ' t="b"' : ' t="str"';
+    const v = typeof value === 'boolean' ? (value ? '1' : '0') : typeof value === 'number' ? String(value) : esc(value);
+    const body = `<c r="${ref}"${s ? ` s="${s}"` : ''}${tAttr}>${f[0]}<v>${v}</v></c>`;
+    if (body === cell.text) return;
+    this.xml = this.xml.slice(0, cell.start) + body + this.xml.slice(cell.end);
+    this.changed = true;
+  }
+  formulaRefs() { return [...this.xml.matchAll(/<c\b[^>]*\sr="([A-Z]+\d+)"[^>]*(?<!\/)>(?:(?!<\/c>)[\s\S])*?<f\b/g)].map((m) => m[1]); }
   hasFormula(ref) { const { cell } = this.cellSpan(ref); return !!(cell && /<f[\s>/]/.test(cell.text)); }
   set(ref, value) {
     const { r, c } = parseRef(ref);
@@ -209,6 +241,14 @@ class Drawing {
   removePicturesIn(ranges) {
     const drop = this.anchors().filter((a) => a.isPic && a.c && ranges.some((g) => a.c >= g.c1 && a.c <= g.c2 && a.r >= g.r1 && a.r <= g.r2));
     for (const a of drop.reverse()) this.xml = this.xml.slice(0, a.start) + this.xml.slice(a.start + a.text.length);
+    // 지운 사진의 자리값(엑셀이 계산해 둔 위치·크기)을 기억해 새 사진에 그대로 쓴다
+    this.oldPics = (this.oldPics || []).concat(drop.map((a) => {
+      const num = (re) => { const m = re.exec(a.text); return m ? Number(m[1]) : null; };
+      const to = /<xdr:to><xdr:col>(\d+)<\/xdr:col><xdr:colOff>(-?\d+)<\/xdr:colOff><xdr:row>(\d+)<\/xdr:row><xdr:rowOff>(-?\d+)<\/xdr:rowOff>/.exec(a.text);
+      const off = /<a:off x="(-?\d+)" y="(-?\d+)"\/>/.exec(a.text); const ext = /<a:ext cx="(\d+)" cy="(\d+)"\/>/.exec(a.text);
+      return { c: a.c, r: a.r, colOff: num(/<xdr:from><xdr:col>\d+<\/xdr:col><xdr:colOff>(-?\d+)/), toC: to ? +to[1] : null, toR: to ? +to[3] : null,
+        x: off ? +off[1] : null, y: off ? +off[2] : null, w: ext ? +ext[1] : null, h: ext ? +ext[2] : null };
+    }).filter((o) => o.x !== null && o.w));
     return drop.length;
   }
   nextId() { let n = 1; for (const m of this.xml.matchAll(/<xdr:cNvPr\b[^>]*\sid="(\d+)"/g)) n = Math.max(n, +m[1]); return n + 1; }
@@ -231,6 +271,19 @@ function rangeBox(geo, g) {
   let w = 0; for (let c = g.c1; c <= g.c2; c++) w += geo.colW(c);
   let h = 0; for (let r = g.r1; r <= g.r2; r++) h += geo.rowH(r);
   return { x, y, w, h };
+}
+
+// 그림의 절대 위치·크기 (a:xfrm). 엑셀은 칸 고정(from/to)을 쓰지만 휴대폰 미리보기 등은 이 값을 쓴다.
+// 원본에 같은 자리 사진이 있었으면 그 값을 그대로, 없으면 원본 사진들로 맞춘 비율로 계산한다.
+function xfrmBox(d, geo, g) {
+  const old = d.oldPics || [];
+  const same = old.find((o) => o.c === g.c1 && o.r === g.r1 && o.toC === g.c2 && o.toR === g.r2);
+  if (same) return { x: same.x, y: same.y, w: same.w, h: same.h };
+  const box = rangeBox(geo, g);
+  const ratios = (f) => { const v = old.map(f).filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b); return v.length ? v[Math.floor(v.length / 2)] : 1; };
+  const fx = ratios((o) => o.w / rangeBox(geo, { c1: o.c, r1: o.r, c2: o.toC, r2: o.toR }).w);
+  const fy = ratios((o) => o.h / rangeBox(geo, { c1: o.c, r1: o.r, c2: o.toC, r2: o.toR }).h);
+  return { x: box.x * fx, y: box.y * fy, w: box.w * fx, h: box.h * fy };
 }
 
 // ───── 값 만들기: "{site}", "{item:최신 검정 일자|날짜}" ─────
@@ -319,7 +372,7 @@ async function fillForm(buffer, map, data = { vars: {}, inspections: [] }) {
   // 칸 모서리에 바로 붙여 고정하므로 열 너비 계산 오차와 상관없이 엑셀에서 칸과 정확히 겹친다.
   const addPicture = async (sh, g, photo, caption) => {
     const d = await drawingOf(sh, true);
-    const box = rangeBox(sh.geometry(), g);
+    const box = xfrmBox(d, sh.geometry(), g);
     const ext = photo.ext === 'png' ? 'png' : 'jpeg';
     const media = `xl/media/maru${++mediaNo}.${ext === 'png' ? 'png' : 'jpg'}`;
     pkg.zip.file(media, photo.buffer);
@@ -461,6 +514,9 @@ async function fillForm(buffer, map, data = { vars: {}, inspections: [] }) {
   }
   for (const i of inspections) if (!used.has(i)) report.unplaced.push({ sheet: '', site: i.site, equipment: i.equipment, reason: '이 점검 양식을 넣을 시트가 양식 지도에 없음' });
 
+  // 수식 결과값 다시 계산 (휴대폰 미리보기처럼 다시 계산하지 않는 프로그램을 위해)
+  report.recalc = await recalcAll(pkg, wb, sst, sheet, sheets);
+
   // 저장: 바뀐 시트·그림, 쓰이지 않는 그림 파일 정리, 열 때 다시 계산
   for (const sh of sheets.values()) if (sh.changed) pkg.write(sh.path, sh.xml);
   for (const d of drawings.values()) {
@@ -475,6 +531,44 @@ async function fillForm(buffer, map, data = { vars: {}, inspections: [] }) {
   if (/<calcPr\b/.test(wbXml)) pkg.write('xl/workbook.xml', wbXml.replace(/<calcPr\b([^>]*?)(\/?)>/, (m, a, slash) => `<calcPr${a.replace(/\sfullCalcOnLoad="[^"]*"/, '')} fullCalcOnLoad="1"${slash}>`));
   else pkg.write('xl/workbook.xml', wbXml.replace(/(<\/sheets>(?:\s*<definedNames>[\s\S]*?<\/definedNames>)?)/, '$1<calcPr fullCalcOnLoad="1"/>'));
   return { buffer: await pkg.out(), report };
+}
+
+async function recalcAll(pkg, wb, sst, sheet, sheets) {
+  for (const name of wb.sheets.keys()) await sheet(name);
+  const byName = new Map([...wb.sheets.entries()].map(([n, p]) => [n, sheets.get(p)]));
+  const memo = new Map(); const busy = new Set();
+  let done = 0; let skipped = 0;
+  const book = {
+    get(sh, ref) {
+      const key = `${sh}!${ref}`;
+      if (memo.has(key)) return memo.get(key);
+      const ws = byName.get(sh);
+      if (!ws) throw new formcalc.Unsupported(`sheet ${sh}`);
+      const info = ws.cellInfo(ref, sst);
+      let v = info.value;
+      if (info.formula && !busy.has(key)) {
+        busy.add(key);
+        try { v = formcalc.evaluate(formcalc.compile(info.formula), book, sh); } finally { busy.delete(key); }
+      }
+      memo.set(key, v);
+      return v;
+    },
+    range(sh, a, b) {
+      const g = parseRange(`${a}:${b}`);
+      const rows = [];
+      for (let r = g.r1; r <= g.r2; r++) { const row = []; for (let c = g.c1; c <= g.c2; c++) row.push(book.get(sh, refOf(c, r))); rows.push(row); }
+      return rows;
+    },
+    name(n) { const s = wb.names.get(n); const sr = s && splitSheetRef(s); return sr ? { sheet: sr.sheet, a: sr.ref } : null; },
+  };
+  for (const [name, ws] of byName) {
+    for (const ref of ws.formulaRefs()) {
+      const info = ws.cellInfo(ref, sst);
+      if (!info.formula) { skipped++; continue; }
+      try { const v = book.get(name, ref); ws.setCached(ref, v); done++; } catch (e) { if (e instanceof formcalc.Unsupported) skipped++; else throw e; }
+    }
+  }
+  return { done, skipped };
 }
 
 const norm = (s) => String(s || '').replace(/\s+/g, '');

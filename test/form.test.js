@@ -160,6 +160,8 @@ test('사업 양식 올리기 → 회차 내용으로 원본 양식 채워 받�
   assert.match(drawings.join(''), /<xdr:from><xdr:col>4<\/xdr:col><xdr:colOff>0<\/xdr:colOff><xdr:row>3<\/xdr:row><xdr:rowOff>0<\/xdr:rowOff><\/xdr:from><xdr:to><xdr:col>7<\/xdr:col><xdr:colOff>0<\/xdr:colOff><xdr:row>4<\/xdr:row><xdr:rowOff>0<\/xdr:rowOff><\/xdr:to><xdr:pic>/);                       // 두 지점 × 두 항목
   assert.ok(!zip.file('xl/calcChain.xml'));
   assert.match(await zip.file('xl/workbook.xml').async('string'), /fullCalcOnLoad="1"/);
+  // 수식 결과값도 새로 계산해 둠 (다시 계산하지 않는 휴대폰 미리보기용)
+  assert.match(await zip.file('xl/worksheets/sheet3.xml').async('string'), /<c r="B18" t="str"><f>[^<]*<\/f><v>지점: 나지점<\/v><\/c>/);
   // 원본에 없던 칸은 건드리지 않음: 수식 유지
   assert.match(await zip.file('xl/worksheets/sheet3.xml').async('string'), /<f>&quot;지점: &quot;&amp;B2<\/f>/);
 
