@@ -286,6 +286,13 @@ function xfrmBox(d, geo, g) {
   return { x: box.x * fx, y: box.y * fy, w: box.w * fx, h: box.h * fy };
 }
 
+// 엑셀은 사진을 칸 고정(from/to)으로 그리지만, 아이폰 미리보기는 a:xfrm 절대 위치로 그리고
+// 표는 왼쪽에 여백(약 0.11인치)을 두고 열을 약 1.2% 넓게 그린다 (실제 아이폰 화면 두 장에서 잰 값).
+// 그래서 a:xfrm만 그만큼 옮겨 둔다. 엑셀·인쇄는 from/to를 쓰므로 영향이 없다.
+const PREVIEW_GUTTER = 108000;  // EMU
+const PREVIEW_SCALE_X = 1.012;
+function previewBox(b) { return { x: Math.round(PREVIEW_GUTTER + b.x * PREVIEW_SCALE_X), y: b.y, w: Math.round(b.w * PREVIEW_SCALE_X), h: b.h }; }
+
 // 사진 비율을 칸 비율에 맞게 가운데를 잘라 쓴다 (늘어나 보이지 않고, 비율을 지키는 보기 앱에서도 칸을 꽉 채움)
 function cropRect(photo, box) {
   if (!photo.width || !photo.height || !box.w || !box.h) return '';
@@ -323,6 +330,7 @@ function render(tpl, ctx) {
     if (v !== '') filled++;
     if (filter === '날짜' || filter === 'date') v = koDate(v);
     else if (filter === '점' && v) v = v.replace(/-/g, '.');
+    else if (filter && filter.startsWith('fmt:') && v) { const n = excelDate(v); if (n !== null) v = formcalc.textFormat(n, filter.slice(4)); }
     else if (filter === '줄' && v) v = v.split(/\n+/)[0];
     else if (filter && filter.startsWith('앞:') && v) v = filter.slice(2) + v;
     return v;
@@ -381,7 +389,7 @@ async function fillForm(buffer, map, data = { vars: {}, inspections: [] }) {
   // 칸 모서리에 바로 붙여 고정하므로 열 너비 계산 오차와 상관없이 엑셀에서 칸과 정확히 겹친다.
   const addPicture = async (sh, g, photo, caption) => {
     const d = await drawingOf(sh, true);
-    const box = xfrmBox(d, sh.geometry(), g);
+    const box = previewBox(xfrmBox(d, sh.geometry(), g));
     const ext = photo.ext === 'png' ? 'png' : 'jpeg';
     const media = `xl/media/maru${++mediaNo}.${ext === 'png' ? 'png' : 'jpg'}`;
     pkg.zip.file(media, photo.buffer);
