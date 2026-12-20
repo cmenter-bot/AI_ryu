@@ -286,6 +286,15 @@ function xfrmBox(d, geo, g) {
   return { x: box.x * fx, y: box.y * fy, w: box.w * fx, h: box.h * fy };
 }
 
+// 사진 비율을 칸 비율에 맞게 가운데를 잘라 쓴다 (늘어나 보이지 않고, 비율을 지키는 보기 앱에서도 칸을 꽉 채움)
+function cropRect(photo, box) {
+  if (!photo.width || !photo.height || !box.w || !box.h) return '';
+  const img = photo.width / photo.height; const cell = box.w / box.h;
+  if (Math.abs(img - cell) / cell < 0.005) return '';
+  if (img > cell) { const cut = Math.round(((1 - cell / img) / 2) * 100000); return `<a:srcRect l="${cut}" r="${cut}"/>`; }
+  const cut = Math.round(((1 - img / cell) / 2) * 100000); return `<a:srcRect t="${cut}" b="${cut}"/>`;
+}
+
 // ───── 값 만들기: "{site}", "{item:최신 검정 일자|날짜}" ─────
 function koDate(v) {
   const m = /^(\d{4})-(\d{2})(?:-(\d{2}))?/.exec(String(v || ''));
@@ -381,7 +390,7 @@ async function fillForm(buffer, map, data = { vars: {}, inspections: [] }) {
     d.rels = d.rels.replace('</Relationships>', `<Relationship Id="${rid}" Type="${REL_IMAGE}" Target="../media/${media.split('/').pop()}"/></Relationships>`);
     const id = d.nextId();
     const inner = `<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${id}" name="사진 ${id}" descr="${esc(caption || '')}"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>`
-      + `<xdr:blipFill><a:blip xmlns:r="${NS_R}" r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>`
+      + `<xdr:blipFill><a:blip xmlns:r="${NS_R}" r:embed="${rid}"/>${cropRect(photo, box)}<a:stretch><a:fillRect/></a:stretch></xdr:blipFill>`
       + `<xdr:spPr><a:xfrm><a:off x="${Math.round(box.x)}" y="${Math.round(box.y)}"/><a:ext cx="${Math.round(box.w)}" cy="${Math.round(box.h)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>`;
     d.append(`<xdr:twoCellAnchor editAs="oneCell"><xdr:from><xdr:col>${g.c1 - 1}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${g.r1 - 1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>`
       + `<xdr:to><xdr:col>${g.c2}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${g.r2}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>${inner}<xdr:clientData/></xdr:twoCellAnchor>`);
