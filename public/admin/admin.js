@@ -20,13 +20,15 @@ function route() {
   if (page === 'i' && id) return shell('list', (c) => detailView(c, Number(id)));
   if (page === 'p' && id) return shell('projects', (c) => projectView(c, Number(id)));
   if (page === 'r' && id) return shell('projects', (c) => roundView(c, Number(id)));
+  if (page === 'list') return shell('list', listView);
   if (pages[page]) return shell(page, pages[page]);
-  return shell('list', listView);
+  return shell('home', dashboardView);
 }
 
 function shell(active, fill) {
   const nav = [
-    ['list', '#/', '점검 목록'],
+    ['home', '#/', '대시보드'],
+    ['list', '#/list', '점검 목록'],
     ['projects', '#/projects', '사업·회차'],
     ['sites', '#/sites', '현장 관리'],
     ['templates', '#/templates', '점검 양식'],
@@ -241,7 +243,7 @@ async function detailView(c, id) {
       } }, '+ 사진첩 칸 추가'),
       locked ? null : h('button.btn.danger', { onclick: async () => {
         if (!confirm('이 점검과 모든 사진을 삭제할까요? 되돌릴 수 없습니다.')) return;
-        try { await api(`/api/inspections/${id}`, { method: 'DELETE' }); location.hash = '#/'; } catch (e) { toast(e.message, 'err'); }
+        try { await api(`/api/inspections/${id}`, { method: 'DELETE' }); location.hash = '#/list'; } catch (e) { toast(e.message, 'err'); }
       } }, '점검 삭제')));
 
   // 점검표 항목은 그룹 제목을 붙여서, 사진첩 칸은 그 아래 따로
@@ -257,7 +259,7 @@ async function detailView(c, id) {
     h('div.slot-grid', insp.slots.map((sl, idx) => slotPanel(insp, sl, idx, reload)))] : [];
   const title = [insp.site_name, insp.equipment_name, insp.inspect_date].filter(Boolean).join(' · ');
   c.replaceChildren(
-    h('div.page-head', h('a.btn', { href: '#/' }, '‹ 목록'), h('h2', title)),
+    h('div.page-head', h('a.btn', { href: '#/list' }, '‹ 목록'), h('h2', title)),
     locked ? h('div.locked-note', `확인완료된 점검입니다 (${insp.confirmed_by_name || ''} · ${insp.confirmed_at}). 고치려면 왼쪽의 '확인 취소'를 누르세요.`) : '',
     h('div.detail-grid', info, h('fieldset.plain', { disabled: locked }, insp.items.length ? h('h3.section-title', '점검표') : null, items, slots)));
 }

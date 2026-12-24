@@ -187,8 +187,37 @@ function roundBoard(round) {
   return { round, summary, sites };
 }
 
+// 대시보드: 진행 중인 정기 회차마다 점검이 끝나지 않은 지점
+function dashboard() {
+  const rounds = db.prepare(`SELECT r.*, p.name AS project_name, p.client FROM rounds r JOIN projects p ON p.id = r.project_id
+    WHERE r.status = 'open' AND p.active = 1 AND r.kind = 'regular' ORDER BY p.id DESC, r.id DESC`).all();
+  const state = (list) => (!list.length ? 'todo' : list.some((i) => i.status === 'draft') ? 'draft' : list.every((i) => i.confirmed_at) ? 'confirmed' : 'submitted');
+  return rounds.map((round) => {
+    const { summary, sites } = roundBoard(round);
+    const withEq = sites.filter((s) => s.equipment.length);
+    const pending = [];
+    let doneSites = 0;
+    for (const s of withEq) {
+      const left = s.equipment.map((e) => ({ id: e.id, name: e.name, state: state(e.inspections),
+        inspector: e.inspections.find((i) => i.status === 'draft')?.inspector_name || '', inspection_id: e.inspections[0]?.id || null }))
+        .filter((e) => e.state === 'todo' || e.state === 'draft');
+      if (!left.length) { doneSites++; continue; }
+      pending.push({ id: s.id, name: s.name, code: s.code, address: s.address, total: s.equipment.length, left,
+        state: left.every((e) => e.state === 'todo') && left.length === s.equipment.length ? 'todo' : 'partial' });
+    }
+    const issues = db.prepare(`SELECT COUNT(*) AS n FROM inspection_items it JOIN inspections i ON i.id = it.inspection_id
+      WHERE i.round_id = ? AND it.result = '불량'`).get(round.id).n;
+    const unconfirmed = db.prepare("SELECT COUNT(*) AS n FROM inspections WHERE round_id = ? AND status = 'submitted' AND confirmed_at IS NULL").get(round.id).n;
+    return { round: { id: round.id, name: round.name, start_date: round.start_date, end_date: round.end_date },
+      project: { id: round.project_id, name: round.project_name, client: round.client },
+      summary, sites: { total: withEq.length, done: doneSites, pending: pending.length }, pending, issues, unconfirmed };
+  });
+}
+
 function mount(app, upload) {
   const office = auth(...OFFICE);
+
+  app.get('/api/dashboard', office, (_req, res) => res.json(dashboard()));
 
   app.get('/api/projects', auth(), (req, res) => {
     const all = req.query.all === '1' && OFFICE.includes(req.user.role);

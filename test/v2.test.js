@@ -175,6 +175,11 @@ test('v2 사업·양식·장비·회차·점검 흐름', async () => {
   assert.equal((await field('GET', `/api/rounds/${round.data.id}/board`)).status, 200);  // 현장 앱도 현황을 봄
   assert.equal(board.sites[0].equipment[0].template_name, '우량계 점검표');
   assert.deepEqual(board.summary, { equipment: 3, done: 0, draft: 1, todo: 2, confirmed: 0 });
+  // 대시보드: 미완료 지점
+  const dash = (await admin('GET', '/api/dashboard')).data.find((d) => d.round.id === round.data.id);
+  assert.deepEqual(dash.sites, { total: 2, done: 0, pending: 2 });
+  assert.deepEqual(dash.pending.map((p) => [p.name, p.state, p.left.map((e) => e.state)]), [['가지점', 'partial', ['draft', 'todo']], ['나지점', 'todo', ['todo']]]);
+  assert.equal((await field('GET', '/api/dashboard')).status, 403);
   await field('PUT', `/api/inspections/${id}`, { status: 'submitted' });
   board = (await admin('GET', `/api/rounds/${round.data.id}/board`)).data;
   assert.equal(board.summary.done, 1);

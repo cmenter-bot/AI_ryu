@@ -331,3 +331,40 @@ async function roundView(c, id) {
         : h('p.muted', { style: { padding: '20px', textAlign: 'center' } }, '조건에 맞는 장비가 없습니다.'))
         : h('p.muted', { style: { padding: '20px', textAlign: 'center' } }, '이 사업에 지점·장비가 없습니다.')));
 }
+
+// ───── 대시보드: 사업별 점검 미완료 지점 ─────
+async function dashboardView(c) {
+  const list = await api('/api/dashboard');
+  const today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  const dday = (end) => {
+    if (!end) return null;
+    const n = Math.round((Date.parse(end) - Date.parse(today)) / 86400000);
+    return n < 0 ? h('span.badge.bad', `기한 ${-n}일 지남`) : h('span.badge' + (n <= 7 ? '.draft' : ''), n === 0 ? '오늘 마감' : `마감 D-${n}`);
+  };
+  const eqChip = (e) => h('span.eq-chip.' + e.state, e.name, e.state === 'draft' ? ` · 작성중${e.inspector ? ` (${e.inspector})` : ''}` : ' · 미착수');
+  const card = (d) => {
+    const pct = d.sites.total ? Math.round((d.sites.done / d.sites.total) * 100) : 0;
+    return h('div.panel.dash-card',
+      h('div.dash-head',
+        h('div', { style: { flex: 1 } },
+          h('div.muted', { style: { fontSize: '12px' } }, [d.project.client, d.project.name].filter(Boolean).join(' · ')),
+          h('a.dash-title', { href: `#/r/${d.round.id}` }, d.round.name)),
+        dday(d.round.end_date)),
+      h('div.dash-stats',
+        h('div', h('div.info-k', '지점 완료'), h('strong', `${d.sites.done} / ${d.sites.total}곳`)),
+        h('div', h('div.info-k', '미완료 지점'), h('strong', { style: { color: d.sites.pending ? 'var(--bad)' : 'var(--good)' } }, `${d.sites.pending}곳`)),
+        h('div', h('div.info-k', '확인 대기'), h('strong', `${d.unconfirmed}건`)),
+        h('div', h('div.info-k', '불량 항목'), h('strong', `${d.issues}건`))),
+      h('div.progress', h('i', { style: { width: pct + '%' } })),
+      d.pending.length
+        ? h('table.dash-table', h('tbody', d.pending.map((s) => h('tr.click', { onclick: () => { location.hash = `#/r/${d.round.id}`; } },
+          h('td', { style: { width: '30%' } }, h('strong', s.name), s.code ? h('span.muted', ` (${s.code})`) : null,
+            h('div.muted', { style: { fontSize: '12px' } }, s.state === 'todo' ? '미착수' : `장비 ${s.total}대 중 ${s.total - s.left.length}대 완료`)),
+          h('td', s.left.map(eqChip))))))
+        : h('p', { style: { padding: '12px 16px', color: 'var(--good)', fontWeight: 600 } }, '모든 지점 점검을 마쳤습니다.'));
+  };
+  c.replaceChildren(
+    h('div.page-head', h('h2', '대시보드')),
+    h('p.muted', { style: { marginTop: '-8px' } }, '진행 중인 정기점검 회차마다 점검을 마치지 않은 지점입니다. 장비를 모두 제출하면 완료로 봅니다.'),
+    ...(list.length ? list.map(card) : [h('div.panel', h('p.muted', { style: { padding: '30px', textAlign: 'center' } }, '진행 중인 정기점검 회차가 없습니다. 사업·회차에서 회차를 추가하세요.'))]));
+}
