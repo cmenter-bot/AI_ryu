@@ -62,3 +62,5 @@ label.field > span { display: block; font-size: 13px; font-weight: 600; color: v
 .brand b { color: var(--sky); }
 a.btn { text-decoration: none; color: inherit; }
 a.btn.primary { color: #fff; }
+.badge.confirmed { background: var(--sky-soft); color: var(--navy-2); }
+.btn.good { background: var(--good); border-color: var(--good); color: #fff; }
