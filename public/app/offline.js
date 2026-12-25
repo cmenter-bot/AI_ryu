@@ -81,7 +81,7 @@ const Offline = (() => {
   async function enqueue(op) {
     op.key = op.key || uid();
     op.at = Date.now();
-    await idb.put('ops', op);
+    op.seq = await idb.put('ops', op);
     await recount();
     flush();
     return op;
@@ -138,6 +138,7 @@ const Offline = (() => {
     throw new Error(`알 수 없는 작업: ${op.type}`);
   }
 
+  const sentPhotos = new Map(); // 이번에 보낸 사진: 보낼 일 번호 → 서버 사진 id
   let flushing = null;
   let retryTimer = null;
   function flush() {
@@ -148,7 +149,12 @@ const Offline = (() => {
         const ops = (await idb.all('ops')).filter((o) => !o.error).sort((a, b) => a.seq - b.seq);
         for (const op of ops) {
           try {
-            await send(op, cache);
+            if (!(await idb.get('ops', op.seq))) continue;                  // 그사이 취소한 일
+            const r = await send(op, cache);
+            if (op.type === 'itemPhoto' || op.type === 'slotPhoto') {
+              if (await idb.get('ops', op.seq)) sentPhotos.set(op.seq, r.id);
+              else await enqueue({ type: 'deletePhoto', insp: op.insp, photoId: r.id }); // 보내는 중에 지운 사진
+            }
             await idb.del('ops', op.seq);
             setOnline(true);
           } catch (e) {
@@ -185,6 +191,6 @@ const Offline = (() => {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) flush(); });
   recount().then(() => flush());
 
-  return { get, putCache, getCache, enqueue, opsFor, realId, flush, on, isTmp, uid, retryFailed, failedOps, dropOp, dropInsp, idb,
+  return { sentPhoto: (seq) => sentPhotos.get(seq), get, putCache, getCache, enqueue, opsFor, realId, flush, on, isTmp, uid, retryFailed, failedOps, dropOp, dropInsp, idb,
     get online() { return online; }, get counts() { return counts; } };
 })();

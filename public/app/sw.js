@@ -1,5 +1,5 @@
 // 앱 화면 파일만 캐시 (점검 데이터와 사진은 항상 서버에서 받음)
-const CACHE = 'maru-app-v5';
+const CACHE = 'maru-app-v6';
 const SHELL = ['/app/', '/app/app.js', '/app/offline.js', '/app/camera.js', '/app/app.css', '/shared/common.js', '/shared/base.css', '/app/icon.svg'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener('activate', (e) => {

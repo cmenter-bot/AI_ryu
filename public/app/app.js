@@ -302,6 +302,12 @@ async function detailView(key) {
   const ctx = { insp, editable, labels, enqueue, stampFor: (caption) => (stampOn() ? [nowStamp(), title, caption] : null) };
 
   const stampChk = h('input', { type: 'checkbox', checked: stampOn(), onchange: (e) => localStorage.setItem(STAMP_KEY, e.target.checked ? '1' : '0') });
+  const stateBadge = h('div', insp.tmp ? h('span.badge.draft', '휴대폰에 저장됨') : stBadge(insp));
+  if (insp.tmp) {
+    window.addEventListener('hashchange', Offline.on(async ({ pending, failed }) => {
+      if (!pending && !failed && (await Offline.realId(key))) stateBadge.replaceChildren(stBadge(insp));
+    }), { once: true });
+  }
   const info = h('div.card.info-card',
     h('div.grid',
       h('div', h('div.k', '점검일'), editable
@@ -312,7 +318,7 @@ async function detailView(key) {
           insp.inspect_date = v; enqueue({ type: 'insp', body: { inspect_date: v } }); toast('점검일을 바꿨습니다.');
         } })
         : insp.inspect_date),
-      h('div', h('div.k', '상태'), insp.tmp ? h('span.badge.draft', '휴대폰에 저장됨') : stBadge(insp)),
+      h('div', h('div.k', '상태'), stateBadge),
       h('div', { style: { gridColumn: '1 / -1' } }, h('div.k', '양식'), insp.template_name)),
     editable ? h('label.toggle', stampChk, '사진에 촬영일시·지점명 표시') : null);
 
@@ -430,11 +436,12 @@ function itemCard(ctx, it, no) {
   // 항목 사진 (선택)
   const thumbs = h('div.thumbs');
   const paintThumbs = () => thumbs.replaceChildren(...it.photos.map((p) => photoThumb(p, editable, it.name, async () => {
-    if (p.seq) await Offline.dropOp(p.seq); else await enqueue({ type: 'deletePhoto', photoId: p.id });
+    await removePhoto(p, enqueue);
     it.photos = it.photos.filter((x) => x !== p);
     paintThumbs();
   })));
   paintThumbs();
+  window.addEventListener('hashchange', Offline.on(() => { if (markSent(it.photos)) paintThumbs(); }), { once: true });
   const shootItem = async () => {
     for (const f of await Camera.nativeShot()) {
       const blob = await resizeImage(f, { stamp: stampFor(it.name) });
@@ -455,11 +462,19 @@ function itemCard(ctx, it, no) {
   return card;
 }
 
+// 사진 지우기: 서버에 올라간 사진은 서버에서, 아직이면 보낼 목록에서
+const removePhoto = (p, enqueue) => {
+  const id = p.id || Offline.sentPhoto(p.seq);
+  return id ? enqueue({ type: 'deletePhoto', photoId: id }) : Offline.dropOp(p.seq);
+};
+// 방금 보낸 사진을 찾아 표시한다. 바뀐 것이 있으면 true
+const markSent = (photos) => photos.filter((p) => p.seq && !p.sent && Offline.sentPhoto(p.seq) && (p.sent = true)).length > 0;
+
 const photoSrc = (p) => (p.local ? (p.url || (p.url = URL.createObjectURL(p.local))) : `/api/photos/${p.id}/file?v=${encodeURIComponent(p.edited_at || '')}`);
 
 function photoThumb(photo, editable, alt, onDelete) {
   const src = photoSrc(photo);
-  return h('div.thumb' + (photo.local ? (photo.error ? '.failed' : '.uploading') : ''),
+  return h('div.thumb' + (photo.local && !photo.sent ? (photo.error ? '.failed' : '.uploading') : ''),
     h('img', { src, loading: 'lazy', alt, onclick: () => viewer(src) }),
     editable ? h('button.del', {
       title: '삭제',
@@ -495,20 +510,14 @@ function albumSection(ctx) {
 
   // 칸에는 한 장만: 같은 칸의 아직 안 보낸 사진은 버리고, 서버 사진은 새 사진으로 바꾼다(replace)
   const putPhoto = async (s, blob, meta) => {
-    for (const p of s.photos) if (p.seq && !p.sent) await Offline.dropOp(p.seq);
+    for (const p of s.photos) if (p.seq && !Offline.sentPhoto(p.seq)) await Offline.dropOp(p.seq);
     const op = await enqueue({ type: 'slotPhoto', sort: s.sort, blob, fields: { taken_at: meta.taken_at, lat: meta.lat, lng: meta.lng } });
     s.photos = [{ local: blob, seq: op.seq }];
     s.filled = true;
     paintTile(s);
   };
   // 전송이 끝난 칸은 "전송 중" 표시를 지운다
-  const off = Offline.on(async () => {
-    const live = new Set((await Offline.idb.all('ops')).map((o) => o.seq));
-    for (const s of slots) {
-      const p = s.photos[0];
-      if (p && p.seq && !p.sent && !live.has(p.seq)) { p.sent = true; paintTile(s); }
-    }
-  });
+  const off = Offline.on(() => { for (const s of slots) if (tiles.has(s.sort) && markSent(s.photos)) paintTile(s); });
   window.addEventListener('hashchange', off, { once: true });
 
   const menu = (s, i) => {
@@ -532,9 +541,9 @@ function albumSection(ctx) {
             enqueue({ type: 'slot', sort: s.sort, body: { caption: cap } });
             paintTile(s); sheet.remove();
           } }, '칸 이름 바꾸기'),
-          photo && (photo.id || !photo.sent) ? h('button.btn.danger.ghost', { onclick: async () => {
+          photo ? h('button.btn.danger.ghost', { onclick: async () => {
             if (!confirm('이 칸의 사진을 지울까요?')) return;
-            for (const p of s.photos) { if (p.seq && !p.sent) await Offline.dropOp(p.seq); else if (p.id) await enqueue({ type: 'deletePhoto', photoId: p.id }); }
+            for (const p of s.photos) await removePhoto(p, enqueue);
             s.photos = []; s.filled = false; s.thumb = null; paintTile(s); sheet.remove();
           } }, '사진 지우기') : null,
         ] : null,
